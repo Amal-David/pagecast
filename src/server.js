@@ -102,12 +102,20 @@ import {
   tryInvokeLiveCommand
 } from "./state-coordinator.js";
 import {
+  createCloudflareApi,
+  describeDnsInstructions,
+  normalizeCustomDomainName,
+  resolveCloudflareApiToken
+} from "./cloudflare-api.js";
+import {
   PAGECAST_PROJECT_MARKER_FILE,
   encodeProjectOwnershipMarker,
+  normalizeCustomDomain,
   normalizeProjectRef,
   normalizeStoredProjectRef,
   projectRefEquals,
   projectRefFilesystemKey,
+  publicBaseUrl,
   validateOwnershipMarker
 } from "./project-ref.js";
 import {
@@ -122,7 +130,20 @@ import {
   normalizePublishMode,
   resolvePublicationContext
 } from "./publication-context.js";
+import {
+  createWorkerClient,
+  normalizeWorkerOrigin,
+  readWorkerCredentials,
+  removeWorkerCredential,
+  writeWorkerCredential,
+  WORKER_CREDENTIAL_FILE
+} from "./worker-client.js";
 import { registerPagecastWorkspace } from "./pagecast-home.js";
+import { contentTypeFor, listPublicTreeFiles } from "./publication-files.js";
+import {
+  publishWorkerSnapshotOneShot as publishWorkerSnapshotOneShotService,
+  rollbackWorkerPublication as rollbackWorkerPublicationService
+} from "./worker-publication-service.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -158,26 +179,6 @@ const PREVIEW_SECURITY_HEADERS = {
   "Cross-Origin-Resource-Policy": "same-origin"
 };
 
-const MIME_TYPES = new Map([
-  [".html", "text/html; charset=utf-8"],
-  [".htm", "text/html; charset=utf-8"],
-  [".css", "text/css; charset=utf-8"],
-  [".js", "text/javascript; charset=utf-8"],
-  [".json", "application/json; charset=utf-8"],
-  [".svg", "image/svg+xml"],
-  [".png", "image/png"],
-  [".jpg", "image/jpeg"],
-  [".jpeg", "image/jpeg"],
-  [".gif", "image/gif"],
-  [".webp", "image/webp"],
-  [".ico", "image/x-icon"],
-  [".txt", "text/plain; charset=utf-8"],
-  [".csv", "text/csv; charset=utf-8"],
-  [".pdf", "application/pdf"],
-  [".woff2", "font/woff2"],
-  [".woff", "font/woff"],
-  [".map", "application/json; charset=utf-8"]
-]);
 
 function isProvisionablePagesError(error) {
   const message = stripAnsi(error?.message || "");
@@ -186,9 +187,6 @@ function isProvisionablePagesError(error) {
   );
 }
 
-function contentTypeFor(filePath) {
-  return MIME_TYPES.get(path.extname(filePath).toLowerCase()) || "application/octet-stream";
-}
 
 function nowIso() {
   return new Date().toISOString();
@@ -466,6 +464,21 @@ function rememberPublicationPagesTarget(publication, pagesConfig) {
 async function persistActualPublicationOrigin(publication, configStore) {
   const baseUrl = publicUrlOrigin(publication?.publicUrl);
   if (!baseUrl) {
+    return;
+  }
+  // publicUrl is the origin people visit, which is the custom domain once
+  // Cloudflare reports it active — and that origin says nothing about which
+  // origin Cloudflare assigned, which is the only thing this function exists to
+  // record. Writing it through would put the custom domain into pages.baseUrl,
+  // the one field the whole design keeps it out of: ownership verification
+  // would then fetch the marker from it, the DNS guidance would name the domain
+  // as its own CNAME target, and every later publish would see the pages.dev
+  // result disagree and deploy again to "correct" it. The publication service
+  // already reconciled the canonical origin against the deploy before layering
+  // the domain on top, so there is nothing left to learn here.
+  const configuredPages = configStore.get().pages;
+  const trackedDomain = String(configuredPages?.customDomain?.name || "").trim().toLowerCase();
+  if (trackedDomain && hostFromBaseUrl(baseUrl) === trackedDomain) {
     return;
   }
   publication.pagesBaseUrl = baseUrl;
@@ -775,8 +788,16 @@ function normalizeConfig(config = {}) {
       accountId,
       accountName,
       branch: DEFAULT_PAGES_BRANCH,
-      baseUrl: normalizePagesBaseUrl(config.pages?.baseUrl, projectName)
+      baseUrl: normalizePagesBaseUrl(config.pages?.baseUrl, projectName),
+      // A custom domain bound to this exact project. Kept beside baseUrl rather
+      // than in it: baseUrl is the Cloudflare-assigned origin that ownership
+      // verification and the post-deploy correction depend on, while this is
+      // user-facing metadata with its own pending/active lifecycle.
+      customDomain: normalizeCustomDomain(config.pages?.customDomain)
     },
+    // Worker connection metadata is intentionally secret-free. Its bearer
+    // credential lives only in the mode-0600 Worker credential file.
+    workers: normalizeWorkersConfig(config.workers),
     feedback: normalizeFeedback(config.feedback),
     // A subtle "Published with Pagecast" badge on shared pages (the word-of-mouth
     // loop). On by default; can be turned off (the white-label/monetization lever).
@@ -822,6 +843,57 @@ function normalizeConfig(config = {}) {
         ? config.installationId
         : null,
     managedTargets: normalizeManagedTargets(config.managedTargets)
+  };
+}
+
+function normalizeWorkersConfig(value = {}) {
+  const profiles = [];
+  const seen = new Set();
+  for (const candidate of Array.isArray(value?.profiles) ? value.profiles : []) {
+    try {
+      const origin = normalizeWorkerOrigin(candidate?.origin, { allowLoopbackHttp: candidate?.allowLoopbackHttp === true });
+      const ownerId = String(candidate?.ownerId || "").trim();
+      const profileId = String(candidate?.profileId || "").trim();
+      if (!/^[A-Za-z0-9_-]{8,128}$/.test(profileId) || !/^[A-Za-z0-9_-]{1,128}$/.test(ownerId) || seen.has(profileId)) continue;
+      seen.add(profileId);
+      profiles.push({
+        profileId, origin, ownerId, credentialRef: WORKER_CREDENTIAL_FILE,
+        allowLoopbackHttp: candidate?.allowLoopbackHttp === true,
+        health: normalizeWorkerHealth(candidate?.health)
+      });
+    } catch {
+      // An invalid historical profile must not become an implicit network target.
+    }
+  }
+  const activeProfileId = profiles.some((profile) => profile.profileId === value?.activeProfileId)
+    ? value.activeProfileId : null;
+  return { activeProfileId, profiles };
+}
+
+const WORKER_BINDING_NAMES = ["d1", "r2", "durableObject", "queue", "assets"];
+
+function workerHealthString(value, pattern, maxLength) {
+  const candidate = typeof value === "string" ? value.trim() : "";
+  return candidate.length > 0 && candidate.length <= maxLength && pattern.test(candidate) ? candidate : null;
+}
+
+function normalizeWorkerHealth(value) {
+  if (!value || typeof value !== "object") return null;
+  const bindings = {};
+  for (const binding of WORKER_BINDING_NAMES) {
+    const state = value.bindings?.[binding];
+    if (["ready", "configured", "unavailable"].includes(state)) bindings[binding] = state;
+  }
+  return {
+    checkedAt: typeof value.checkedAt === "string" ? value.checkedAt : null,
+    ok: value.ok === true,
+    apiVersion: Number(value.apiVersion) || null,
+    capabilities: Array.isArray(value.capabilities) ? [...new Set(value.capabilities.filter((item) => typeof item === "string" && /^[a-z0-9._-]{1,80}$/.test(item)))].sort().slice(0, 32) : [],
+    deployment: workerHealthString(value.deployment, /^[A-Za-z0-9._-]+$/, 128),
+    environment: workerHealthString(value.environment, /^[A-Za-z0-9._-]+$/, 80),
+    hostname: workerHealthString(value.hostname, /^[A-Za-z0-9.-]+$/, 253),
+    customDomain: workerHealthString(value.customDomain, /^[A-Za-z0-9.-]+$/, 253),
+    bindings
   };
 }
 
@@ -966,40 +1038,6 @@ async function copyPublicTree(
   await copyDirectory(sourceRoot);
 }
 
-async function listPublicTreeFiles(rootDir) {
-  const files = [];
-
-  async function walk(currentSource, currentRelative = "") {
-    const entries = await fs.readdir(currentSource, { withFileTypes: true });
-    for (const entry of entries) {
-      if (entry.name.startsWith(".")) {
-        continue;
-      }
-      const sourcePath = path.join(currentSource, entry.name);
-      const relativePath = path.join(currentRelative, entry.name);
-      if (entry.isSymbolicLink()) {
-        continue;
-      }
-      if (entry.isDirectory()) {
-        await walk(sourcePath, relativePath);
-        continue;
-      }
-      if (!entry.isFile()) {
-        continue;
-      }
-      files.push(relativePath.split(path.sep).join("/"));
-    }
-  }
-
-  try {
-    await walk(rootDir);
-  } catch (error) {
-    if (error.code !== "ENOENT") {
-      throw error;
-    }
-  }
-  return files.sort((a, b) => a.localeCompare(b));
-}
 
 function firstUsableIso(...values) {
   for (const value of values) {
@@ -1060,6 +1098,11 @@ function safePublicUrl(value) {
   } catch {
     return null;
   }
+}
+
+// The bare host of an origin, for the CNAME target in DNS guidance.
+function hostFromBaseUrl(value) {
+  return safePublicUrl(String(value || ""))?.host || "";
 }
 
 function relativePublicRootPath(publicUrl) {
@@ -1634,6 +1677,15 @@ export function createConfigStore({
       badge: config.badge,
       defaultExpiry: config.defaultExpiry,
       cloudflareSyncEnabled: config.cloudflareSyncEnabled,
+      workers: {
+        activeProfileId: config.workers.activeProfileId,
+        profiles: config.workers.profiles.map(({ profileId, origin, ownerId, allowLoopbackHttp, health }) => ({
+          profileId, origin, ownerId, allowLoopbackHttp,
+          configured: true,
+          verified: health?.ok === true,
+          health: normalizeWorkerHealth(health)
+        }))
+      },
       telemetryConsent: config.telemetry,
       local: config.local
     });
@@ -1662,7 +1714,11 @@ export function createConfigStore({
           projectName: nextProjectName,
           accountId: nextAccountId,
           accountName: nextAccountName,
-          baseUrl: nextBaseUrl
+          baseUrl: nextBaseUrl,
+          // A custom domain is bound to one Cloudflare project. Switching
+          // targets must not carry it across — the new project does not serve
+          // that hostname, and keeping it would hand out dead links.
+          customDomain: sameTarget ? current.pages.customDomain : null
         }
       });
       return adoptExisting && nextConfig.pages.accountId
@@ -1672,6 +1728,99 @@ export function createConfigStore({
           })
         : nextConfig;
     });
+  }
+
+  async function connectWorker({ origin, ownerId, token, allowLoopbackHttp = false, fetchImpl = fetch } = {}) {
+    const normalizedOrigin = normalizeWorkerOrigin(origin, { allowLoopbackHttp });
+    const normalizedOwnerId = String(ownerId || "").trim();
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(normalizedOwnerId)) {
+      throw appError("Worker owner ID is invalid.", 400);
+    }
+    const matchingProfiles = config.workers.profiles.filter((profile) =>
+      profile.origin === normalizedOrigin && profile.ownerId === normalizedOwnerId
+    );
+    const existingProfile = matchingProfiles.find((profile) => profile.profileId === config.workers.activeProfileId)
+      || (matchingProfiles.length === 1 ? matchingProfiles[0] : null);
+    if (matchingProfiles.length > 1 && !existingProfile) {
+      throw appError("More than one Worker profile matches this owner and origin. Disconnect the duplicate profile before rotating its credential.", 409);
+    }
+    const profileId = existingProfile?.profileId || randomBytes(12).toString("base64url");
+    const client = createWorkerClient({ origin: normalizedOrigin, ownerId: normalizedOwnerId, token, fetchImpl });
+    const capability = await client.capabilities();
+    if (capability.actor !== "token" || capability.ownerId !== normalizedOwnerId) {
+      throw appError("Use a scoped Worker token belonging to the selected owner.", 403);
+    }
+    const credentials = await readWorkerCredentials({ dataDir });
+    const previousToken = credentials[profileId];
+    await writeWorkerCredential({ dataDir, profileId, token });
+    try {
+      return await enqueueConfigMutation((current) => normalizeConfig({
+        ...current,
+        workers: {
+          activeProfileId: profileId,
+          profiles: existingProfile
+            ? current.workers.profiles.map((profile) => profile.profileId === profileId
+              ? {
+                  ...profile,
+                  health: normalizeWorkerHealth({ checkedAt: nowIso(), ok: true, ...capability })
+                }
+              : profile)
+            : [...current.workers.profiles, {
+                profileId, origin: normalizedOrigin, ownerId: normalizedOwnerId,
+                credentialRef: WORKER_CREDENTIAL_FILE, allowLoopbackHttp,
+                health: normalizeWorkerHealth({ checkedAt: nowIso(), ok: true, ...capability })
+              }]
+        }
+      }));
+    } catch (error) {
+      try {
+        if (typeof previousToken === "string" && previousToken) {
+          await writeWorkerCredential({ dataDir, profileId, token: previousToken });
+        } else {
+          await removeWorkerCredential({ dataDir, profileId });
+        }
+      } catch (rollbackError) {
+        throw appError(`Worker profile changes could not be saved and the prior credential could not be restored (${rollbackError.message}).`, 500);
+      }
+      throw error;
+    }
+  }
+
+  async function disconnectWorker(profileId = config.workers.activeProfileId) {
+    const id = String(profileId || "");
+    if (!id) return get();
+    const next = await enqueueConfigMutation((current) => normalizeConfig({
+      ...current,
+      workers: {
+        activeProfileId: current.workers.activeProfileId === id ? null : current.workers.activeProfileId,
+        profiles: current.workers.profiles.filter((profile) => profile.profileId !== id)
+      }
+    }));
+    try {
+      await removeWorkerCredential({ dataDir, profileId: id });
+    } catch (error) {
+      throw appError("Worker profile was disconnected, but its orphaned secure credential could not be deleted. Remove it from the Pagecast credential store manually.", 500);
+    }
+    return next;
+  }
+
+  async function recordWorkerHealth(profileId, health) {
+    return enqueueConfigMutation((current) => normalizeConfig({
+      ...current,
+      workers: {
+        ...current.workers,
+        profiles: current.workers.profiles.map((profile) => profile.profileId === profileId
+          ? { ...profile, health: normalizeWorkerHealth({ checkedAt: nowIso(), ok: health?.ok === true, ...health }) }
+          : profile)
+      }
+    }));
+  }
+
+  async function workerClient(profileId = config.workers.activeProfileId, { fetchImpl = fetch } = {}) {
+    const profile = config.workers.profiles.find((candidate) => candidate.profileId === profileId);
+    if (!profile) throw appError("No Worker connection is configured. Run `pagecast workers connect`.", 401);
+    const credentials = await readWorkerCredentials({ dataDir });
+    return { profile, client: createWorkerClient({ ...profile, token: credentials[profile.profileId], fetchImpl }) };
   }
 
   function getOwnerId() {
@@ -1760,6 +1909,25 @@ export function createConfigStore({
     return getPublicConfig();
   }
 
+  // Record the custom domain bound to the current target. Passing null clears
+  // it. Partial updates merge, so a status poll can advance pending -> active
+  // without restating the name.
+  async function setCustomDomain(customDomain) {
+    await enqueueConfigMutation((current) =>
+      normalizeConfig({
+        ...current,
+        pages: {
+          ...current.pages,
+          customDomain:
+            customDomain === null
+              ? null
+              : { ...(current.pages.customDomain || {}), ...customDomain }
+        }
+      })
+    );
+    return getPublicConfig();
+  }
+
   return {
     init,
     setBadge,
@@ -1768,11 +1936,16 @@ export function createConfigStore({
     setCloudflareSyncEnabled,
     setLocalRuntime,
     setTelemetry,
+    setCustomDomain,
     ensureTelemetryId,
     markTelemetryNotified,
     get,
     getPublicConfig,
     updatePages,
+    connectWorker,
+    disconnectWorker,
+    recordWorkerHealth,
+    workerClient,
     updateFeedback,
     getOwnerId,
     isTargetManaged,
@@ -2100,6 +2273,7 @@ export function createCloudflarePagesPublisher(options = {}) {
     projectRefEquals,
     projectRefFilesystemKey,
     projectRootImportSlug,
+    publicBaseUrl,
     publicationTokenFilesystemKey,
     randomBytes,
     renderAuthMiddleware,
@@ -2286,6 +2460,23 @@ export function createReportStore({
     // staged-folder/URL-path key, so backfill slug from token.
     const slug = publication.slug || publication.token;
     const projectRef = storedProjectRef(publication);
+    let workerTarget = null;
+    try {
+      if (publication?.target?.backend === "workers" && typeof publication.target.publicationId === "string" && typeof publication.target.origin === "string" && typeof publication.target.ownerId === "string") {
+        workerTarget = {
+          backend: "workers", publicationId: publication.target.publicationId,
+          origin: normalizeWorkerOrigin(publication.target.origin, { allowLoopbackHttp: publication.target.allowLoopbackHttp === true }),
+          ownerId: publication.target.ownerId,
+          activeVersionId: typeof publication.target.activeVersionId === "string" ? publication.target.activeVersionId : null,
+          linkKind: publication.target.linkKind === "public" ? "public" : "unlisted",
+          accessMode: ["public", "unlisted", "password", "allowlist"].includes(publication.target.accessMode) ? publication.target.accessMode : "unlisted",
+          profileId: typeof publication.target.profileId === "string" ? publication.target.profileId : "",
+          allowLoopbackHttp: publication.target.allowLoopbackHttp === true
+        };
+      }
+    } catch {
+      workerTarget = null;
+    }
     return {
       ...publication,
       kind,
@@ -2293,7 +2484,8 @@ export function createReportStore({
       // Whether this link was published as a public "drop" (short, guessable
       // slug). Legacy publications default to the unlisted classification.
       drop: publication.drop === true,
-      targetAttributed: Boolean(projectRef),
+      target: workerTarget || { backend: "pages", projectRef },
+      targetAttributed: workerTarget ? true : Boolean(projectRef),
       publicUrl: kind === "snapshot" ? publication.publicUrl || null : null,
       pagesProjectName: normalizePagesProjectNameSafe(publication.pagesProjectName),
       pagesAccountId: normalizeAccountIdSafe(publication.pagesAccountId),
@@ -2640,6 +2832,10 @@ export function createReportStore({
         drop: publication.drop === true,
         passwordProtected
       }),
+      backend: publication.target?.backend === "workers" ? "workers" : "pages",
+      workerPublicationId: publication.target?.backend === "workers" ? publication.target.publicationId : null,
+      activeVersionId: publication.target?.backend === "workers" ? publication.target.activeVersionId || null : null,
+      accessMode: publication.target?.backend === "workers" ? publication.target.accessMode || "unlisted" : null,
       targetAttributed:
         publication.targetAttributed === true || Boolean(storedProjectRef(publication)),
       active,
@@ -2753,6 +2949,27 @@ export function createReportStore({
     report.sourcePath = normalizedPath;
     report.rootDir = path.dirname(normalizedPath);
     report.entryFile = path.basename(normalizedPath);
+    report.workingDir = null;
+    report.buildCommand = "";
+    report.buildOutputDir = "";
+    report.buildOutputRoot = null;
+    report.buildStatus = "ready";
+    report.buildError = "";
+    report.sourceMode = "source-tracked";
+    report.updatedAt = nowIso();
+    await save();
+    return report;
+  }
+
+  async function replaceSourceWithFolder(id, folderPath) {
+    const report = reports.get(id);
+    if (!report) throw appError("Report was not found.", 404);
+    const normalizedPath = await normalizeLocalFolderPath(folderPath);
+    report.kind = "folder";
+    report.name = path.basename(normalizedPath);
+    report.sourcePath = normalizedPath;
+    report.rootDir = normalizedPath;
+    report.entryFile = await findFolderEntry(normalizedPath);
     report.workingDir = null;
     report.buildCommand = "";
     report.buildOutputDir = "";
@@ -3351,6 +3568,23 @@ export function createReportStore({
     return match;
   }
 
+  async function restorePublication(token) {
+    const match = findPublication(token);
+    if (!match) throw appError("Published link was not found.", 404);
+    if (!match.publication.revokedAt) return match;
+    const priorRevokedAt = match.publication.revokedAt;
+    const priorUpdatedAt = match.report.updatedAt;
+    match.publication.revokedAt = null;
+    match.publication.updatedAt = nowIso();
+    match.report.updatedAt = match.publication.updatedAt;
+    try { await save(); } catch (error) {
+      match.publication.revokedAt = priorRevokedAt;
+      match.report.updatedAt = priorUpdatedAt;
+      throw error;
+    }
+    return match;
+  }
+
   async function revokeAll(id) {
     const report = reports.get(id);
     if (!report) {
@@ -3906,6 +4140,37 @@ export function createReportStore({
     return match;
   }
 
+  // Re-host every stored link on a target after its public origin changes.
+  //
+  // Publication URLs are persisted at publish time, so without this a newly
+  // active custom domain would be invisible: the dashboard, CLI, and MCP would
+  // all keep handing out the pages.dev links they recorded earlier. Only the
+  // origin is replaced — the `/p/<slug>/` path, and therefore the link's
+  // identity, is untouched.
+  async function rebasePublicationUrls(pagesConfig, origin) {
+    const nextOrigin = String(origin || "").trim();
+    if (!nextOrigin) {
+      return 0;
+    }
+    let changed = 0;
+    for (const publication of listPublications(pagesConfig)) {
+      if (publication.kind !== "snapshot" || !publication.publicUrl) {
+        continue;
+      }
+      const slug = publication.slug || publication.token;
+      const nextUrl = joinUrl(nextOrigin, `/p/${encodeURIComponent(slug)}/`);
+      if (publication.publicUrl === nextUrl) {
+        continue;
+      }
+      publication.publicUrl = nextUrl;
+      changed += 1;
+    }
+    if (changed > 0) {
+      await save();
+    }
+    return changed;
+  }
+
   async function resolveAsset(id, rawAssetPath = "") {
     const report = reports.get(id);
     if (!report) {
@@ -4250,6 +4515,7 @@ export function createReportStore({
     get,
     addPath: serializeStoreMutation(addPath),
     replaceSourceWithPath: serializeStoreMutation(replaceSourceWithPath),
+    replaceSourceWithFolder: serializeStoreMutation(replaceSourceWithFolder),
     addFolder: serializeStoreMutation(addFolder),
     addUpload: serializeStoreMutation(addUpload),
     addFolderUpload: serializeStoreMutation(addFolderUpload),
@@ -4279,10 +4545,12 @@ export function createReportStore({
     protectedPublicationManifest,
     setPublicationExpiry: serializeStoreMutation(setPublicationExpiry),
     revokePublication: serializeStoreMutation(revokePublication),
+    restorePublication: serializeStoreMutation(restorePublication),
     revokeAll: serializeStoreMutation(revokeAll),
     syncSnapshot: serializeStoreMutation(syncSnapshot),
     adoptPublicationTarget: serializeStoreMutation(adoptPublicationTarget),
     renameSlug: serializeStoreMutation(renameSlug),
+    rebasePublicationUrls: serializeStoreMutation(rebasePublicationUrls),
     restorePublicationSlug: serializeStoreMutation(restorePublicationSlug),
     detachToWorkingCopy: serializeStoreMutation(detachToWorkingCopy),
     readContent,
@@ -4854,6 +5122,7 @@ export function createAdminHandler({
   watchManager,
   connectionJobs = new Map(),
   serviceFetch = fetch,
+  cloudflareApiFetchImpl = fetch,
   commandCapability = "",
   bindHost = DEFAULT_HOST,
   allowedHosts = []
@@ -4953,6 +5222,7 @@ export function createAdminHandler({
           watchManager,
           connectionJobs,
           serviceFetch,
+          cloudflareApiFetchImpl,
           commandCapability
         });
         if (
@@ -5104,6 +5374,11 @@ export async function executeDaemonCommand({
 function reportDeploymentTargets(store, report, currentPages) {
   const targets = new Map();
   for (const publication of store.activeSnapshotPublications(report)) {
+    // Worker publications own their version, access, and delivery lifecycle in
+    // the Worker API. This target list feeds Pages-only deploy operations.
+    if (publication.target?.backend === "workers") {
+      continue;
+    }
     const pagesConfig = pagesConfigForPublication(publication, currentPages);
     const key = projectRefFilesystemKey(pagesConfig);
     if (!targets.has(key)) {
@@ -5442,10 +5717,16 @@ async function handleApi(
     watchManager,
     connectionJobs,
     serviceFetch,
+    cloudflareApiFetchImpl = fetch,
     commandCapability
   }
 ) {
   const options = reportOptions({ getAdminBaseUrl, getLocalPublicBaseUrl });
+
+  // Every custom-domain route and command builds its client here, so the
+  // transport has exactly one definition per request.
+  const domainClient = () =>
+    createPagesDomainClient({ cloudflareAuth, fetchImpl: cloudflareApiFetchImpl });
 
   function updateConnectionJob(job, status, patch = {}) {
     Object.assign(job, patch, { status, updatedAt: nowIso() });
@@ -5552,6 +5833,27 @@ async function handleApi(
       enabled: enabled === true,
       password: typeof password === "string" ? password : ""
     });
+  }
+
+  function workerPublication(token) {
+    const match = store.findPublication(token);
+    if (!match?.publication?.target || match.publication.target.backend !== "workers") {
+      throw appError("That publication is not backed by a Pagecast Worker.", 404);
+    }
+    return match;
+  }
+
+  function assertPagesPublication(match) {
+    if (match?.publication?.target?.backend === "workers") {
+      throw appError("This is a Worker publication. Use its Worker delivery controls instead.", 409);
+    }
+    return match;
+  }
+
+  async function withWorkerPublication(token, callback) {
+    const match = workerPublication(token);
+    const { profile, client } = await configStore.workerClient(match.publication.target.profileId, { fetchImpl: serviceFetch });
+    return callback({ match, profile, client, publicationId: match.publication.target.publicationId });
   }
 
   async function publishSnapshot(id, body = {}) {
@@ -5707,6 +6009,43 @@ async function handleApi(
       sendJson(res, 200, result);
       return;
     }
+    // Custom-domain commands reconcile local state against Cloudflare, so even
+    // the status read is an owned mutation.
+    if (body.command === "pages_domain_add") {
+      const result = await runOwnedMutation(() =>
+        addCloudflarePagesDomainWithContext({
+          domain: payload.domain,
+          configStore,
+          store,
+          domainApi: domainClient()
+        })
+      );
+      sendJson(res, 200, result);
+      return;
+    }
+    if (body.command === "pages_domain_status") {
+      const result = await runOwnedMutation(() =>
+        getCloudflarePagesDomainWithContext({
+          configStore,
+          store,
+          domainApi: domainClient()
+        })
+      );
+      sendJson(res, 200, result);
+      return;
+    }
+    if (body.command === "pages_domain_remove") {
+      const result = await runOwnedMutation(() =>
+        removeCloudflarePagesDomainWithContext({
+          domain: payload.domain,
+          configStore,
+          store,
+          domainApi: domainClient()
+        })
+      );
+      sendJson(res, 200, result);
+      return;
+    }
     if (body.command === "pages_deploy_site") {
       const result = await deployQueue.enqueue(() =>
         deployCloudflarePagesSiteWithContext({
@@ -5755,6 +6094,21 @@ async function handleApi(
       return;
     }
     if (body.command === "publish_report") {
+      if (payload.backend === "workers") {
+        const publishWorker = () => publishWorkerSnapshotOneShot({
+          ...payload,
+          dataDir: store.dataDir,
+          env: {},
+          workerFetchImpl: serviceFetch,
+          store,
+          configStore
+        });
+        const result = mutationQueue
+          ? await mutationQueue.enqueue(publishWorker)
+          : await publishWorker();
+        sendJson(res, 200, result);
+        return;
+      }
       const publishReport = async () => {
         const publishMode = normalizePublishMode({
           mode: payload.mode,
@@ -5897,6 +6251,7 @@ async function handleApi(
   }
 
   async function syncSnapshotPublication({ report, publication }) {
+    assertPagesPublication({ report, publication });
     const currentPages = configStore.get().pages;
     let pagesConfig = pagesConfigForPublication(publication, currentPages);
     await store.beginOperations([
@@ -5965,6 +6320,7 @@ async function handleApi(
       if (publication.revokedAt || publication.kind !== "snapshot") {
         continue;
       }
+      assertPagesPublication({ publication });
       const slug = publication.slug || publication.token;
       const pagesConfig = pagesConfigForPublication(publication, configStore.get().pages);
       await store.beginOperations([
@@ -6267,6 +6623,231 @@ async function handleApi(
     return;
   }
 
+  // The dashboard only ever speaks to these local, specific endpoints. They
+  // select a configured profile and fixed Worker control-plane operation; no
+  // remote URL, bearer credential, or arbitrary method/path crosses the UI.
+  if (url.pathname === "/api/workers/connect" && req.method === "POST") {
+    const body = await readJsonBody(req);
+    if (Object.keys(body).some((key) => !["origin", "ownerId", "token", "allowLoopbackHttp"].includes(key))) throw appError("Invalid Worker connection request.", 400);
+    if (typeof body.token !== "string" || !body.token.trim()) throw appError("A Worker credential is required.", 400);
+    await configStore.connectWorker({ origin: body.origin, ownerId: body.ownerId, token: body.token, allowLoopbackHttp: body.allowLoopbackHttp === true, fetchImpl: serviceFetch });
+    // The credential is intentionally not returned and the UI clears it after
+    // this response; config only contains safe connection metadata.
+    sendJson(res, 201, { config: configStore.getPublicConfig() });
+    return;
+  }
+
+  if (url.pathname === "/api/workers/status" && req.method === "GET") {
+    sendJson(res, 200, { workers: configStore.getPublicConfig().workers });
+    return;
+  }
+
+  const workerHealthMatch = /^\/api\/workers\/([^/]+)\/health$/.exec(url.pathname);
+  if (workerHealthMatch && req.method === "POST") {
+    await readJsonBody(req);
+    const profileId = decodeURIComponent(workerHealthMatch[1]);
+    const { profile, client } = await configStore.workerClient(profileId, { fetchImpl: serviceFetch });
+    try {
+      const capability = await client.capabilities();
+      await configStore.recordWorkerHealth(profile.profileId, { ok: true, ...capability });
+    } catch (error) {
+      await configStore.recordWorkerHealth(profile.profileId, { ok: false });
+      throw error;
+    }
+    sendJson(res, 200, { workers: configStore.getPublicConfig().workers });
+    return;
+  }
+
+  const workerDisconnectMatch = /^\/api\/workers\/([^/]+)$/.exec(url.pathname);
+  if (workerDisconnectMatch && req.method === "DELETE") {
+    await readJsonBody(req);
+    await configStore.disconnectWorker(decodeURIComponent(workerDisconnectMatch[1]));
+    sendJson(res, 200, { config: configStore.getPublicConfig() });
+    return;
+  }
+
+  const workerOverviewMatch = /^\/api\/worker-publications\/([^/]+)\/overview$/.exec(url.pathname);
+  if (workerOverviewMatch && req.method === "GET") {
+    const token = decodeURIComponent(workerOverviewMatch[1]);
+    const section = url.searchParams.get("section");
+    if (!section || !["versions", "access", "team", "analytics", "automations"].includes(section)) throw appError("Choose a supported Worker dashboard section.", 400);
+    const payload = await withWorkerPublication(token, async ({ match, profile, client, publicationId }) => {
+      const read = async (key, action) => {
+        try { return [key, { state: "ready", data: await action() }]; }
+        catch (error) { return [key, { state: "unknown", error: error?.message || "Unavailable" }]; }
+      };
+      const resources = {
+        versions: () => [read("versions", () => client.listVersions(publicationId))],
+        access: () => [read("access", () => client.accessPolicy(publicationId)), read("grants", () => client.grants(publicationId))],
+        team: () => [read("organization", () => client.organization()), read("actors", () => client.actors()), read("memberships", () => client.memberships()), read("comments", () => client.comments(publicationId)), read("reviews", () => client.reviews(publicationId))],
+        analytics: () => [read("analytics", () => client.analytics(publicationId, "summary")), read("timeseries", () => client.analytics(publicationId, "timeseries")), read("events", () => client.analytics(publicationId, "events"))],
+        automations: () => [read("webhooks", () => client.webhooks()), read("jobs", async () => {
+          const jobs = await client.jobs();
+          const items = Array.isArray(jobs.jobs) ? jobs.jobs : [];
+          return { ...jobs, jobs: items.map(({ artifactKey, ...job }) => ({ ...job, artifactAvailable: job.hasArtifact === true, contentType: null })) };
+        })]
+      };
+      const entries = await Promise.all(resources[section]());
+      return { token, publicationId, origin: profile.origin, ownerId: profile.ownerId, stored: { activeVersionId: match.publication.target.activeVersionId || null, accessMode: match.publication.target.accessMode || "unlisted", linkKind: match.publication.target.linkKind || "unlisted" }, resources: Object.fromEntries(entries) };
+    });
+    sendJson(res, 200, payload);
+    return;
+  }
+
+  const workerAuditMatch = /^\/api\/worker-publications\/([^/]+)\/audit$/.exec(url.pathname);
+  if (workerAuditMatch && req.method === "GET") {
+    const token = decodeURIComponent(workerAuditMatch[1]);
+    sendJson(res, 200, await withWorkerPublication(token, ({ client }) => client.audit({ cursor: url.searchParams.get("cursor") || "", limit: 50 })));
+    return;
+  }
+
+  const workerVersionActionMatch = /^\/api\/worker-publications\/([^/]+)\/versions\/([^/]+)\/(activate|rollback)$/.exec(url.pathname);
+  if (workerVersionActionMatch && req.method === "POST") {
+    const body = await readJsonBody(req);
+    if (body.confirm !== true) throw appError("Confirm the version change before continuing.", 400);
+    const [, encodedToken, encodedVersionId, action] = workerVersionActionMatch;
+    const token = decodeURIComponent(encodedToken); const versionId = decodeURIComponent(encodedVersionId);
+    const result = await withWorkerPublication(token, async ({ match, client, publicationId }) => {
+      await (action === "rollback" ? client.rollback(publicationId, versionId) : client.activate(publicationId, versionId));
+      match.publication.target = { ...match.publication.target, activeVersionId: versionId };
+      await store.syncSnapshot(token);
+      return { token, versionId, action };
+    });
+    sendJson(res, 200, result);
+    return;
+  }
+
+  const workerRevokeMatch = /^\/api\/worker-publications\/([^/]+)\/(revoke|restore)$/.exec(url.pathname);
+  if (workerRevokeMatch && req.method === "POST") {
+    const body = await readJsonBody(req);
+    if (body.confirm !== true) throw appError("Confirm this availability change before continuing.", 400);
+    const token = decodeURIComponent(workerRevokeMatch[1]); const action = workerRevokeMatch[2];
+    await withWorkerPublication(token, async ({ client, publicationId }) => {
+      await (action === "revoke" ? client.revoke(publicationId) : client.restore(publicationId));
+    });
+    const result = action === "revoke" ? await store.revokePublication(token) : await store.restorePublication(token);
+    sendJson(res, 200, { token, action, publication: store.formatPublication(result.publication, options) });
+    return;
+  }
+
+  const workerAccessMatch = /^\/api\/worker-publications\/([^/]+)\/access$/.exec(url.pathname);
+  if (workerAccessMatch && req.method === "PUT") {
+    const body = await readJsonBody(req);
+    if (body.confirm !== true || !["public", "unlisted", "password", "allowlist"].includes(body.mode)) throw appError("Confirm a valid access mode before continuing.", 400);
+    if (body.mode === "password" && (typeof body.password !== "string" || body.password.trim().length < 12)) {
+      throw appError("Enter a password of at least 12 characters before enabling password access.", 400);
+    }
+    const token = decodeURIComponent(workerAccessMatch[1]);
+    const result = await withWorkerPublication(token, async ({ match, client, publicationId }) => {
+      await client.setAccessPolicy(publicationId, { mode: body.mode, ...(typeof body.password === "string" ? { password: body.password } : {}), ...(body.expiresAt === null || typeof body.expiresAt === "string" ? { expiresAt: body.expiresAt } : {}) });
+      const policy = await client.accessPolicy(publicationId);
+      if (!policy || !["public", "unlisted", "password", "allowlist"].includes(policy.mode)) {
+        throw appError("The Worker updated access but did not return the persisted policy. Refresh before making another access change.", 502);
+      }
+      match.publication.target = { ...match.publication.target, accessMode: policy.mode };
+      await store.syncSnapshot(token);
+      return { token, accessMode: policy.mode, policy };
+    });
+    sendJson(res, 200, result);
+    return;
+  }
+
+  const workerAccessExpiryMatch = /^\/api\/worker-publications\/([^/]+)\/access\/expiry$/.exec(url.pathname);
+  if (workerAccessExpiryMatch && req.method === "PATCH") {
+    const body = await readJsonBody(req);
+    if (body.confirm !== true || (body.expiresAt !== null && typeof body.expiresAt !== "string")) throw appError("Confirm a valid access expiry before continuing.", 400);
+    const token = decodeURIComponent(workerAccessExpiryMatch[1]);
+    const result = await withWorkerPublication(token, async ({ match, client, publicationId }) => {
+      await client.setExpiry(publicationId, body.expiresAt);
+      const policy = await client.accessPolicy(publicationId);
+      if (!policy || !["public", "unlisted", "password", "allowlist"].includes(policy.mode)) {
+        throw appError("The Worker updated expiry but did not return the persisted policy. Refresh before making another access change.", 502);
+      }
+      match.publication.target = { ...match.publication.target, accessMode: policy.mode };
+      await store.syncSnapshot(token);
+      return { token, accessMode: policy.mode, policy };
+    });
+    sendJson(res, 200, result);
+    return;
+  }
+
+  const workerGrantMatch = /^\/api\/worker-publications\/([^/]+)\/grants(?:\/([^/]+))?$/.exec(url.pathname);
+  if (workerGrantMatch) {
+    const token = decodeURIComponent(workerGrantMatch[1]); const grantId = workerGrantMatch[2] ? decodeURIComponent(workerGrantMatch[2]) : null;
+    if (req.method === "GET" && !grantId) { sendJson(res, 200, await withWorkerPublication(token, ({ client, publicationId }) => client.grants(publicationId))); return; }
+    if (req.method === "POST" && !grantId) {
+      const body = await readJsonBody(req); if (body.confirm !== true) throw appError("Confirm grant creation before continuing.", 400);
+      const result = await withWorkerPublication(token, ({ client, publicationId }) => client.createGrant(publicationId, { permission: body.permission, expiresAt: body.expiresAt ?? null }));
+      // A credential can be returned once by the remote service. It is passed
+      // through only in this response, never retained in React query/cache.
+      sendJson(res, 201, result); return;
+    }
+    if (req.method === "DELETE" && grantId) { await readJsonBody(req); sendJson(res, 200, await withWorkerPublication(token, ({ client, publicationId }) => client.revokeGrant(publicationId, grantId))); return; }
+  }
+
+  const workerJobActionMatch = /^\/api\/worker-publications\/([^/]+)\/jobs\/([^/]+)\/(cancel|retry)$/.exec(url.pathname);
+  if (workerJobActionMatch && req.method === "POST") {
+    const body = await readJsonBody(req); if (body.confirm !== true) throw appError("Confirm the job action before continuing.", 400);
+    sendJson(res, 200, await withWorkerPublication(decodeURIComponent(workerJobActionMatch[1]), ({ client }) => client.jobAction(decodeURIComponent(workerJobActionMatch[2]), workerJobActionMatch[3])));
+    return;
+  }
+
+  const workerJobCreateMatch = /^\/api\/worker-publications\/([^/]+)\/jobs$/.exec(url.pathname);
+  if (workerJobCreateMatch && req.method === "POST") {
+    const body = await readJsonBody(req); if (body.confirm !== true) throw appError("Confirm job creation before continuing.", 400);
+    sendJson(res, 201, await withWorkerPublication(decodeURIComponent(workerJobCreateMatch[1]), ({ client, publicationId }) => client.createJob({ kind: body.kind, publicationId, versionId: body.versionId, dedupeKey: body.dedupeKey, payload: body.payload })));
+    return;
+  }
+
+  const workerCollaborationMatch = /^\/api\/worker-publications\/([^/]+)\/collaboration\/(organization|members|comments|reviews)(?:\/([^/]+))?(?:\/(resolve|accept))?$/.exec(url.pathname);
+  if (workerCollaborationMatch) {
+    const token = decodeURIComponent(workerCollaborationMatch[1]); const resource = workerCollaborationMatch[2]; const id = workerCollaborationMatch[3] ? decodeURIComponent(workerCollaborationMatch[3]) : null; const action = workerCollaborationMatch[4] || "";
+    if (resource === "organization" && req.method === "PUT") { const body = await readJsonBody(req); sendJson(res, 200, await withWorkerPublication(token, ({ client }) => client.setOrganization({ namespace: body.namespace, displayName: body.displayName }))); return; }
+    if (resource === "members" && req.method === "POST" && !id) { const body = await readJsonBody(req); const result = await withWorkerPublication(token, ({ client }) => client.inviteMember({ actorId: body.actorId, role: body.role })); sendJson(res, 201, result); return; }
+    if (resource === "members" && req.method === "DELETE" && id) { await readJsonBody(req); sendJson(res, 200, await withWorkerPublication(token, ({ client }) => client.removeMember(id))); return; }
+    if (resource === "members" && req.method === "POST" && id && action === "accept") { const body = await readJsonBody(req); if (typeof body.invitation !== "string") throw appError("An invitation is required.", 400); sendJson(res, 200, await withWorkerPublication(token, ({ client }) => client.acceptMember(id, body.invitation))); return; }
+    if (resource === "comments" && req.method === "POST" && !id) { const body = await readJsonBody(req); sendJson(res, 201, await withWorkerPublication(token, ({ client, publicationId }) => client.createComment(publicationId, { body: body.body, versionId: body.versionId }))); return; }
+    if (resource === "comments" && req.method === "PATCH" && id) { const body = await readJsonBody(req); sendJson(res, 200, await withWorkerPublication(token, ({ client, publicationId }) => client.updateComment(publicationId, id, { body: body.body }))); return; }
+    if (resource === "comments" && req.method === "POST" && id && action === "resolve") { const body = await readJsonBody(req); sendJson(res, 200, await withWorkerPublication(token, ({ client, publicationId }) => client.resolveComment(publicationId, id, body.resolved === true))); return; }
+    if (resource === "comments" && req.method === "DELETE" && id) { await readJsonBody(req); sendJson(res, 200, await withWorkerPublication(token, ({ client, publicationId }) => client.deleteComment(publicationId, id))); return; }
+    if (resource === "reviews" && req.method === "POST") { const body = await readJsonBody(req); sendJson(res, 201, await withWorkerPublication(token, ({ client, publicationId }) => client.review(publicationId, { versionId: body.versionId, decision: body.decision }))); return; }
+  }
+
+  const workerWebhookMatch = /^\/api\/worker-publications\/([^/]+)\/webhooks(?:\/([^/]+)(?:\/(rotate))?)?$/.exec(url.pathname);
+  if (workerWebhookMatch) {
+    const token = decodeURIComponent(workerWebhookMatch[1]); const webhookId = workerWebhookMatch[2] ? decodeURIComponent(workerWebhookMatch[2]) : null; const rotate = workerWebhookMatch[3];
+    if (req.method === "GET" && !webhookId) { sendJson(res, 200, await withWorkerPublication(token, ({ client }) => client.webhooks())); return; }
+    if (req.method === "POST" && !webhookId) { const body = await readJsonBody(req); if (body.confirm !== true || !Array.isArray(body.eventTypes) || body.eventTypes.some((item) => !["publication.published", "publication.expired"].includes(item))) throw appError("Confirm a supported webhook topic before continuing.", 400); sendJson(res, 201, await withWorkerPublication(token, ({ client }) => client.createWebhook({ destination: body.destination, eventTypes: body.eventTypes }))); return; }
+    if (req.method === "PATCH" && webhookId) { const body = await readJsonBody(req); if (Object.keys(body).some((key) => !["destination", "eventTypes", "disabled"].includes(key))) throw appError("Invalid webhook update.", 400); sendJson(res, 200, await withWorkerPublication(token, ({ client }) => client.updateWebhook(webhookId, body))); return; }
+    if (req.method === "DELETE" && webhookId) { await readJsonBody(req); sendJson(res, 200, await withWorkerPublication(token, ({ client }) => client.deleteWebhook(webhookId))); return; }
+    if (req.method === "POST" && webhookId && rotate) { const body = await readJsonBody(req); if (body.confirm !== true) throw appError("Confirm webhook rotation before continuing.", 400); sendJson(res, 200, await withWorkerPublication(token, ({ client }) => client.rotateWebhook(webhookId))); return; }
+  }
+
+  const workerDeliveryListMatch = /^\/api\/worker-publications\/([^/]+)\/webhooks\/([^/]+)\/deliveries$/.exec(url.pathname);
+  if (workerDeliveryListMatch && req.method === "GET") {
+    sendJson(res, 200, await withWorkerPublication(decodeURIComponent(workerDeliveryListMatch[1]), ({ client }) => client.webhookDeliveries(decodeURIComponent(workerDeliveryListMatch[2]))));
+    return;
+  }
+
+  const workerDeliveryRetryMatch = /^\/api\/worker-publications\/([^/]+)\/webhooks\/([^/]+)\/deliveries\/([^/]+)\/retry$/.exec(url.pathname);
+  if (workerDeliveryRetryMatch && req.method === "POST") {
+    const body = await readJsonBody(req); if (body.confirm !== true) throw appError("Confirm delivery retry before continuing.", 400);
+    sendJson(res, 200, await withWorkerPublication(decodeURIComponent(workerDeliveryRetryMatch[1]), ({ client }) => client.deliveryRetry(decodeURIComponent(workerDeliveryRetryMatch[2]), decodeURIComponent(workerDeliveryRetryMatch[3]))));
+    return;
+  }
+
+  const workerMigrationMatch = /^\/api\/publications\/([^/]+)\/migrate-to-worker$/.exec(url.pathname);
+  if (workerMigrationMatch && req.method === "POST") {
+    const body = await readJsonBody(req); if (body.confirm !== true || Object.keys(body).some((key) => !["confirm", "password"].includes(key))) throw appError("Confirm migration; the Pages URL will remain available for recovery.", 400);
+    const token = decodeURIComponent(workerMigrationMatch[1]); const match = store.findPublication(token);
+    if (!match || match.publication.target?.backend === "workers") throw appError("Choose a Pages publication that has not already migrated.", 409);
+    if (!match.report.sourcePath) throw appError("This Pages publication has no recoverable local source and remains Pages-only.", 409);
+    if (match.report.passwordProtected && (typeof body.password !== "string" || body.password.length < 12)) throw appError("A protected Pages publication requires a new Worker password of at least 12 characters.", 400);
+    const result = await publishWorkerSnapshotOneShot({ path: match.report.sourcePath, mode: "new", label: match.publication.label, password: match.report.passwordProtected ? body.password : undefined, disableProtection: !match.report.passwordProtected, expiresAt: match.publication.expiresAt, linkKind: match.publication.drop ? "public" : "unlisted", drop: match.publication.drop === true, attachToReportId: match.report.id, dataDir: store.dataDir, workerFetchImpl: serviceFetch, store, configStore });
+    sendJson(res, 201, { ...result, preservedPagesUrl: match.publication.publicUrl, recovery: "The Pages publication remains unchanged; revoke the Worker publication to recover." });
+    return;
+  }
+
   if (url.pathname === "/api/config" && req.method === "GET") {
     sendJson(res, 200, { config: configStore.getPublicConfig() });
     return;
@@ -6329,6 +6910,45 @@ async function handleApi(
     // getPublicConfig (not the setter's full return) so authCookieSecret never
     // reaches the client.
     sendJson(res, 200, { config: configStore.getPublicConfig() });
+    return;
+  }
+
+  // Custom domain. The reconcile is a POST because it behaves like one: it asks
+  // Cloudflare what the domain is doing and then writes the answer, persisting
+  // the config and re-hosting every stored publication URL. Shaped as a GET it
+  // read as safe to every method-based rule in the admin handler at once — no
+  // CSRF token, no command capability, and no place in the mutation queue —
+  // which is three exemptions for one route that earns none of them.
+  if (url.pathname === "/api/pages/domain/status" && req.method === "POST") {
+    const result = await getCloudflarePagesDomainWithContext({
+      configStore,
+      store,
+      domainApi: domainClient()
+    });
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (url.pathname === "/api/pages/domain" && req.method === "POST") {
+    const body = await readJsonBody(req);
+    const result = await addCloudflarePagesDomainWithContext({
+      domain: body.domain,
+      configStore,
+      store,
+      domainApi: domainClient()
+    });
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (url.pathname === "/api/pages/domain" && req.method === "DELETE") {
+    const result = await removeCloudflarePagesDomainWithContext({
+      domain: url.searchParams.get("domain") || "",
+      configStore,
+      store,
+      domainApi: domainClient()
+    });
+    sendJson(res, 200, result);
     return;
   }
 
@@ -6813,7 +7433,7 @@ async function handleApi(
     const fresh = store.get(report.id);
     const latest = [...(fresh?.publications || [])]
       .reverse()
-      .find((p) => !p.revokedAt && p.kind === "snapshot");
+      .find((p) => !p.revokedAt && p.kind === "snapshot" && p.target?.backend !== "workers");
 
     let publication;
     if (latest) {
@@ -6845,9 +7465,11 @@ async function handleApi(
       throw appError("Set `confirm: true` to attach this legacy link to the selected project.", 400);
     }
     const token = decodeURIComponent(targetAdoptionMatch[1]);
-    if (!store.findPublication(token)) {
+    const existing = store.findPublication(token);
+    if (!existing) {
       throw appError("Published link was not found.", 404);
     }
+    assertPagesPublication(existing);
     const current = configStore.get().pages;
     const selectedAccountId = body.accountId || current.accountId;
     const selectedProjectName = body.projectName || current.projectName;
@@ -6893,6 +7515,7 @@ async function handleApi(
     if (!existing) {
       throw appError("Published link was not found.", 404);
     }
+    assertPagesPublication(existing);
     if (existing.publication.kind !== "snapshot") {
       throw appError("Only snapshot publications can be synced.", 400);
     }
@@ -6918,6 +7541,7 @@ async function handleApi(
     if (!existing) {
       throw appError("Published link was not found.", 404);
     }
+    assertPagesPublication(existing);
     if (existing.publication.kind !== "snapshot") {
       throw appError("Only snapshot publications can expire.", 400);
     }
@@ -6958,6 +7582,7 @@ async function handleApi(
     if (!existing) {
       throw appError("Published link was not found.", 404);
     }
+    assertPagesPublication(existing);
     const previous = {
       slug: existing.publication.slug || existing.publication.token,
       drop: existing.publication.drop === true,
@@ -7034,6 +7659,9 @@ async function handleApi(
     if (!reportBeforeRevoke) {
       throw appError("Report was not found.", 404);
     }
+    if (reportBeforeRevoke.publications?.some((publication) => publication.target?.backend === "workers" && !publication.revokedAt)) {
+      throw appError("This report has a Worker publication. Use its Worker delivery controls instead.", 409);
+    }
     const snapshotRevokedCount = await revokeSnapshotPublications(
       reportBeforeRevoke.publications || []
     );
@@ -7050,6 +7678,9 @@ async function handleApi(
     const id = decodeURIComponent(deleteMatch[1]);
     const reportBeforeDelete = store.get(id);
     if (reportBeforeDelete) {
+      if (reportBeforeDelete.publications?.some((publication) => publication.target?.backend === "workers" && !publication.revokedAt)) {
+        throw appError("This report has a Worker publication. Use its Worker delivery controls instead.", 409);
+      }
       await revokeSnapshotPublications(reportBeforeDelete.publications || []);
     }
     const removed = await store.remove(id);
@@ -7074,6 +7705,7 @@ async function handleApi(
     if (!existing) {
       throw appError("Published link was not found.", 404);
     }
+    assertPagesPublication(existing);
     if (!existing.publication.revokedAt && existing.publication.kind === "snapshot") {
       await revokeSnapshotPublications([existing.publication]);
     } else if (existing.publication.revokedAt) {
@@ -7270,6 +7902,9 @@ export async function startServers({
   tunnelTimeoutMs = 30000,
   fetchImpl = fetch,
   cloudflareAuthSpawnImpl = spawn,
+  // Only the custom-domain client calls api.cloudflare.com. Kept separate from
+  // fetchImpl so a test double for one cannot silently answer for the other.
+  cloudflareApiFetchImpl = fetch,
   cloudflareLoginTimeoutMs = DEFAULT_CLOUDFLARE_LOGIN_TIMEOUT_MS,
   cloudflareListTimeoutMs = DEFAULT_CLOUDFLARE_LIST_TIMEOUT_MS,
   pagesDeploySpawnImpl = spawn,
@@ -7423,6 +8058,7 @@ export async function startServers({
         mutationQueue,
         watchManager,
         serviceFetch: fetchImpl,
+        cloudflareApiFetchImpl,
         commandCapability,
         bindHost: urlHost,
         allowedHosts: [displayHostname]
@@ -7890,6 +8526,349 @@ async function getCloudflarePagesStatusOneShot({
   };
 }
 
+// --- Custom domains --------------------------------------------------------
+//
+// Wrangler has no command for Pages custom domains, so these are the only
+// operations in Pagecast that reach api.cloudflare.com directly. Credentials
+// come from cloudflare-api.js; refreshSession is handed in because invoking
+// Wrangler is what renews an expired OAuth token.
+function createPagesDomainClient({ cloudflareAuth, fetchImpl = fetch } = {}) {
+  return createCloudflareApi({
+    fetchImpl,
+    resolveToken: () =>
+      resolveCloudflareApiToken({
+        refreshSession: cloudflareAuth ? () => cloudflareAuth.refreshSession() : null
+      })
+  });
+}
+
+function requireConfiguredTarget(pages) {
+  if (!pages?.accountId || !pages?.projectName) {
+    throw appError(
+      "Connect Cloudflare and choose a Pages project first (`pagecast pages setup`).",
+      409
+    );
+  }
+  return pages;
+}
+
+/**
+ * Reconcile the stored domain against what Cloudflare reports, and if the
+ * public origin changed as a result, re-host every stored link on the target.
+ *
+ * Live pages keep whatever og:url was baked into them at publish time. That
+ * cannot be corrected without re-preparing each snapshot from its source
+ * tree, which would silently deploy any source edits made since — so it is
+ * reported as `staleMetadata` rather than fixed behind the user's back.
+ */
+async function applyDomainState({ configStore, store, remote, pages }) {
+  const before = publicBaseUrl(pages);
+  await configStore.setCustomDomain(remote);
+  const nextPages = configStore.get().pages;
+  const after = publicBaseUrl(nextPages);
+
+  let rebased = 0;
+  if (after && after !== before && store) {
+    rebased = await store.rebasePublicationUrls(nextPages, after);
+  }
+  return {
+    customDomain: nextPages.customDomain,
+    publicBaseUrl: after,
+    originChanged: after !== before,
+    rebased,
+    // Every re-hosted link is a live page whose baked social metadata still
+    // names the old origin. Re-publishing that page is what refreshes it.
+    staleMetadata: rebased,
+    progress: domainProgress(remote)
+  };
+}
+
+/**
+ * The two sub-checks Cloudflare runs behind a `pending` domain, reported
+ * separately because they fail for different reasons and have different fixes.
+ *
+ * Validation is DNS: the record does not resolve to the project yet.
+ * Verification is the certificate. A domain stuck at `pending` is otherwise
+ * indistinguishable from one that is merely slow, and `status` alone cannot
+ * tell someone which of the two they still have to act on. Read straight off
+ * the Cloudflare record rather than persisted — it is a progress reading, not
+ * state Pagecast owns.
+ */
+function domainProgress(remote) {
+  if (!remote) {
+    return null;
+  }
+  const validation = String(remote.validationStatus || "").trim();
+  const verification = String(remote.verificationStatus || "").trim();
+  const certificateAuthority = String(remote.certificateAuthority || "").trim();
+  if (!validation && !verification && !certificateAuthority) {
+    return null;
+  }
+  return { validation, verification, certificateAuthority };
+}
+
+export async function addCloudflarePagesDomain(options = {}) {
+  const dataDir = options.dataDir || path.join(PROJECT_ROOT, ".pagecast");
+  return runCoordinatedHeadlessOperation(
+    {
+      dataDir,
+      routeToDaemon: options.routeToDaemon,
+      command: "pages_domain_add",
+      payload: { domain: options.domain },
+      commandFetchImpl: options.commandFetchImpl || fetch
+    },
+    () => addCloudflarePagesDomainOneShot({ ...options, dataDir })
+  );
+}
+
+// The headless variants share one context builder so a one-shot CLI call and
+// the running daemon take exactly the same code path, as adapter parity
+// requires.
+async function createDomainContext({
+  dataDir,
+  cloudflareAuthSpawnImpl = spawn,
+  fetchImpl = fetch,
+  domainApi = null
+}) {
+  const store = createReportStore({ dataDir });
+  await store.init();
+  const { configStore, cloudflareAuth } = await createHeadlessCloudflareContext({
+    dataDir,
+    store,
+    cloudflareAuthSpawnImpl
+  });
+  return {
+    store,
+    configStore,
+    domainApi: domainApi || createPagesDomainClient({ cloudflareAuth, fetchImpl })
+  };
+}
+
+async function addCloudflarePagesDomainOneShot({
+  domain,
+  dataDir = path.join(PROJECT_ROOT, ".pagecast"),
+  cloudflareAuthSpawnImpl = spawn,
+  fetchImpl = fetch,
+  domainApi = null
+} = {}) {
+  const context = await createDomainContext({
+    dataDir,
+    cloudflareAuthSpawnImpl,
+    fetchImpl,
+    domainApi
+  });
+  return addCloudflarePagesDomainWithContext({ domain, ...context });
+}
+
+export async function addCloudflarePagesDomainWithContext({
+  domain,
+  configStore,
+  store,
+  domainApi
+} = {}) {
+  const name = normalizeCustomDomainName(domain);
+  const pages = requireConfiguredTarget(configStore.get().pages);
+  const api = domainApi;
+
+  // Pagecast tracks one domain per target, because publicBaseUrl has to resolve
+  // to exactly one origin. Replacing a live domain in place would quietly rewrite
+  // every stored link back to the pages.dev origin — the new domain starts
+  // `pending` — so refuse instead and let the caller decide.
+  const tracked = pages.customDomain?.name || "";
+  if (tracked && tracked !== name) {
+    throw appError(
+      `This target already uses ${tracked}. Pagecast tracks one custom domain per Pages project, ` +
+        `so remove it first (\`pagecast pages domain remove\`) before adding ${name}. ` +
+        `${tracked} keeps serving at Cloudflare either way.`,
+      409
+    );
+  }
+
+  // A domain already attached at Cloudflare — added in its dashboard, or left
+  // behind by an earlier Pagecast target — is adopted rather than re-created.
+  // Without this the `unadopted` names the status command reports would be a
+  // dead end, since the only command that takes a domain is this one.
+  const attached = await api.listPagesDomains({
+    accountId: pages.accountId,
+    projectName: pages.projectName
+  });
+  const existing = attached.find((entry) => entry.name === name) || null;
+  const record =
+    existing ||
+    (await api.addPagesDomain({
+      accountId: pages.accountId,
+      projectName: pages.projectName,
+      domain: name
+    }));
+
+  const applied = await applyDomainState({
+    configStore,
+    store,
+    pages,
+    // Re-adding the same domain is a reconcile, not a fresh attachment, so it
+    // keeps the timestamp it was first recorded with.
+    remote: { ...record, addedAt: pages.customDomain?.addedAt || nowIso() }
+  });
+  return {
+    ...applied,
+    adopted: Boolean(existing),
+    dns: describeDnsInstructions(name, hostFromBaseUrl(pages.baseUrl)),
+    unadopted: attached.filter((entry) => entry.name !== name).map((entry) => entry.name),
+    config: configStore.getPublicConfig()
+  };
+}
+
+export async function getCloudflarePagesDomain(options = {}) {
+  const dataDir = options.dataDir || path.join(PROJECT_ROOT, ".pagecast");
+  return runCoordinatedHeadlessOperation(
+    {
+      dataDir,
+      routeToDaemon: options.routeToDaemon,
+      command: "pages_domain_status",
+      commandFetchImpl: options.commandFetchImpl || fetch
+    },
+    () => getCloudflarePagesDomainOneShot({ ...options, dataDir })
+  );
+}
+
+async function getCloudflarePagesDomainOneShot({
+  dataDir = path.join(PROJECT_ROOT, ".pagecast"),
+  cloudflareAuthSpawnImpl = spawn,
+  fetchImpl = fetch,
+  domainApi = null
+} = {}) {
+  const context = await createDomainContext({
+    dataDir,
+    cloudflareAuthSpawnImpl,
+    fetchImpl,
+    domainApi
+  });
+  return getCloudflarePagesDomainWithContext(context);
+}
+
+export async function getCloudflarePagesDomainWithContext({
+  configStore,
+  store,
+  domainApi
+} = {}) {
+  const pages = requireConfiguredTarget(configStore.get().pages);
+  const stored = pages.customDomain;
+  const api = domainApi;
+  const remoteDomains = await api.listPagesDomains({
+    accountId: pages.accountId,
+    projectName: pages.projectName
+  });
+
+  if (!stored) {
+    // Nothing tracked locally. Report what Cloudflare has so an operator who
+    // added a domain in the dashboard can see it and adopt it.
+    return {
+      customDomain: null,
+      publicBaseUrl: publicBaseUrl(pages),
+      originChanged: false,
+      rebased: 0,
+      staleMetadata: 0,
+      unadopted: remoteDomains.map((entry) => entry.name),
+      config: configStore.getPublicConfig()
+    };
+  }
+
+  const match = remoteDomains.find((entry) => entry.name === stored.name);
+  if (!match) {
+    // Removed at Cloudflare behind our back. Fall back to pages.dev rather
+    // than keep handing out links to a hostname that no longer resolves.
+    const applied = await applyDomainState({ configStore, store, pages, remote: null });
+    return {
+      ...applied,
+      removedRemotely: stored.name,
+      unadopted: remoteDomains.map((entry) => entry.name),
+      config: configStore.getPublicConfig()
+    };
+  }
+
+  const applied = await applyDomainState({
+    configStore,
+    store,
+    pages,
+    remote: { ...match, addedAt: stored.addedAt }
+  });
+  return {
+    ...applied,
+    dns: describeDnsInstructions(stored.name, hostFromBaseUrl(pages.baseUrl)),
+    unadopted: remoteDomains
+      .filter((entry) => entry.name !== stored.name)
+      .map((entry) => entry.name),
+    config: configStore.getPublicConfig()
+  };
+}
+
+export async function removeCloudflarePagesDomain(options = {}) {
+  const dataDir = options.dataDir || path.join(PROJECT_ROOT, ".pagecast");
+  return runCoordinatedHeadlessOperation(
+    {
+      dataDir,
+      routeToDaemon: options.routeToDaemon,
+      command: "pages_domain_remove",
+      payload: { domain: options.domain },
+      commandFetchImpl: options.commandFetchImpl || fetch
+    },
+    () => removeCloudflarePagesDomainOneShot({ ...options, dataDir })
+  );
+}
+
+async function removeCloudflarePagesDomainOneShot({
+  domain,
+  dataDir = path.join(PROJECT_ROOT, ".pagecast"),
+  cloudflareAuthSpawnImpl = spawn,
+  fetchImpl = fetch,
+  domainApi = null
+} = {}) {
+  const context = await createDomainContext({
+    dataDir,
+    cloudflareAuthSpawnImpl,
+    fetchImpl,
+    domainApi
+  });
+  return removeCloudflarePagesDomainWithContext({ domain, ...context });
+}
+
+export async function removeCloudflarePagesDomainWithContext({
+  domain,
+  configStore,
+  store,
+  domainApi
+} = {}) {
+  const pages = requireConfiguredTarget(configStore.get().pages);
+  const name = normalizeCustomDomainName(domain || pages.customDomain?.name || "");
+  const api = domainApi;
+
+  // Detach locally even if Cloudflare already has no such domain — a 404 here
+  // means the desired end state is already true remotely.
+  try {
+    await api.deletePagesDomain({
+      accountId: pages.accountId,
+      projectName: pages.projectName,
+      domain: name
+    });
+  } catch (error) {
+    if (error?.statusCode !== 404) {
+      throw error;
+    }
+  }
+
+  const applied =
+    pages.customDomain?.name === name
+      ? await applyDomainState({ configStore, store, pages, remote: null })
+      : {
+          customDomain: pages.customDomain,
+          publicBaseUrl: publicBaseUrl(pages),
+          originChanged: false,
+          rebased: 0,
+          staleMetadata: 0
+        };
+  return { ...applied, removed: name, config: configStore.getPublicConfig() };
+}
+
 export async function listCloudflarePagesProjects(options = {}) {
   const dataDir = options.dataDir || path.join(PROJECT_ROOT, ".pagecast");
   return runCoordinatedHeadlessOperation(
@@ -8313,6 +9292,9 @@ async function deployCloudflarePagesSiteOneShot({
 // structured (statusCode-bearing) error when the user is not signed in, so the
 // caller can turn it into clear guidance instead of a stack trace.
 export async function publishReportSnapshot(options = {}) {
+  if (options.backend && options.backend !== "pages" && options.backend !== "workers") {
+    throw appError("`backend` must be `pages` or `workers`.", 400);
+  }
   const dataDir = options.dataDir || path.join(PROJECT_ROOT, ".pagecast");
   const callerEnv = options.env || process.env;
   const routedContextId =
@@ -8336,12 +9318,28 @@ export async function publishReportSnapshot(options = {}) {
         itemKey: options.itemKey,
         mode: options.mode,
         newLink: options.newLink === true,
-        update: options.update
+        update: options.update,
+        ...(options.backend === "workers" ? {
+          backend: "workers",
+          expiresAt: options.expiresAt,
+          linkKind: options.linkKind,
+          drop: options.drop === true,
+          attachToReportId: options.attachToReportId
+        } : {})
       },
       { fetchImpl: options.commandFetchImpl || fetch }
     );
     if (routed !== null) {
       return routed;
+    }
+  }
+  if (options.backend === "workers") {
+    const lease = new WorkspaceLease(dataDir);
+    await lease.acquire({ capability: randomBytes(32).toString("base64url") });
+    try {
+      return await publishWorkerSnapshotOneShot({ ...options, dataDir });
+    } finally {
+      await lease.release();
     }
   }
   const lease = new WorkspaceLease(dataDir);
@@ -8351,6 +9349,34 @@ export async function publishReportSnapshot(options = {}) {
   } finally {
     await lease.release();
   }
+}
+
+function workerPublicationDependencies() {
+  return {
+    createReportStore,
+    createConfigStore,
+    WorkspaceLease,
+    randomBytes,
+    fs,
+    appError,
+    normalizePublishMode,
+    resolvePublicationContext,
+    resolveExpiresAt
+  };
+}
+
+async function publishWorkerSnapshotOneShot(options = {}) {
+  return publishWorkerSnapshotOneShotService(
+    { ...options, dataDir: options.dataDir || path.join(PROJECT_ROOT, ".pagecast") },
+    workerPublicationDependencies()
+  );
+}
+
+export async function rollbackWorkerPublication(options = {}) {
+  return rollbackWorkerPublicationService(
+    { ...options, dataDir: options.dataDir || path.join(PROJECT_ROOT, ".pagecast") },
+    workerPublicationDependencies()
+  );
 }
 
 async function publishReportSnapshotOneShot({

@@ -1,8 +1,11 @@
 # Pagecast — agent plugin
 
-Lets your coding agent (Claude Code, Codex, or any Agent-Skills-compatible tool)
-offer to publish a freshly created **HTML or Markdown** report, plan, or doc to a
-shareable public URL—and execute an explicit Pagecast request immediately.
+Lets your coding agent (Pi, OpenCode, Command Code, Amp, Claude Code, Codex, or
+any Agent-Skills-compatible tool) offer to publish a freshly created **HTML or
+Markdown** report, plan, or doc to a shareable public URL—and execute an
+explicit Pagecast request immediately. Pagecast is the free, open-source
+alternative to Claude Artifacts and Codex Sites that runs on your own
+Cloudflare account.
 
 How it works: a passive `PostToolUse` hook notices when an HTML/Markdown file is
 written and hints the agent. The `publish-report` skill tells the agent to offer
@@ -23,12 +26,24 @@ npx pagecast publish "/absolute/path/file.md" --json
 one command:
 
 ```sh
-npx skills add https://github.com/amal-david/pagecast --skill publish-report
+npx skills add https://github.com/amal-david/pagecast --skill publish-report -g
+# or name your harnesses:
+npx skills add https://github.com/amal-david/pagecast --skill publish-report -g \
+  -a pi -a opencode -a command-code -a amp -a codex -a claude-code
 ```
 
-This supports Codex, Claude Code, Cursor, Gemini CLI, and the other agents
-supported by the Skills CLI. See the
+This supports Pi, OpenCode, Command Code, Amp, Codex, Claude Code, Cursor,
+Gemini CLI, and the other agents supported by the Skills CLI. See the
 [Pagecast listing on Skills.sh](https://www.skills.sh/amal-david/pagecast/publish-report).
+
+**Pi, OpenCode, Command Code, Amp, and other shared-folder harnesses** — copy
+the portable skill into the shared `~/.agents/skills/` folder they read:
+
+```sh
+# from a clone of the repo:
+mkdir -p ~/.agents/skills
+cp -R .codex/skills/publish-report ~/.agents/skills/
+```
 
 **Codex CLI / Codex desktop** — copy the Codex-native skill:
 
@@ -58,11 +73,12 @@ different things. The Pagecast skill asks whether you want a Claude Code Artifac
 or a Pagecast Cloudflare Pages link. Say "publish this with Pagecast" when you
 want to skip the choice and use the Cloudflare Pages URL path.
 
-**Other Agent-Skills tools** — copy the portable skill:
+**Other Agent-Skills tools** — copy the portable skill folder (not the Claude
+plugin copy, which includes Claude-specific Artifact prompting):
 
 ```sh
 # from a clone of the repo:
-cp plugin/skills/publish-report/SKILL.md /path/to/your-agent/skills/publish-report/SKILL.md
+cp -R .codex/skills/publish-report /path/to/your-agent/skills/publish-report
 ```
 
 The portable `SKILL.md` is the Agent-Skills format. The detection hook is

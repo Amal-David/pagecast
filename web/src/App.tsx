@@ -12,6 +12,7 @@ import {
   Copy,
   ExternalLink,
   FileText,
+  Globe,
   Link2,
   Loader2,
   Monitor,
@@ -53,6 +54,7 @@ import { CloudflareConnect } from "@/components/cloudflare-connect";
 import { DeployHistory } from "@/components/deploy-history";
 import { FeedbackCard } from "@/components/feedback-card";
 import { DefaultExpiryCard } from "@/components/default-expiry-card";
+import { CustomDomainCard } from "@/components/custom-domain-card";
 import { ActivityPanel, GlobalActivity } from "@/components/activity-panel";
 import { AddReport } from "@/components/add-report";
 import { PagecastHomeOnboarding } from "@/components/pagecast-home-onboarding";
@@ -60,6 +62,9 @@ import { PublicationRow } from "@/components/publication-row";
 import { OperationJournal } from "@/components/operation-journal";
 import { PreviewDialog } from "@/components/preview-dialog";
 import { EditorSheet } from "@/components/editor/editor-sheet";
+import { WorkerConnectionCard } from "@/components/worker-connection-card";
+import { WorkerPublicationPanel } from "@/components/worker-publication-panel";
+import { DeliveryPicker } from "@/components/delivery-picker";
 import {
   useAutoSync,
   useBuildReport,
@@ -93,7 +98,12 @@ import { copyToClipboard, relativeTime } from "@/lib/format";
 import type { CloudflareProject, CloudflareStatus, FeedbackConfig, Report } from "@/lib/types";
 
 type ActiveView = "pages" | "activity" | "settings";
-type SettingsSection = "publishing" | "deploy-history" | "link-defaults" | "analytics";
+type SettingsSection =
+  | "publishing"
+  | "deploy-history"
+  | "custom-domain"
+  | "link-defaults"
+  | "analytics";
 
 interface ActivityItem extends ActivityEventDetail {
   id: string;
@@ -126,6 +136,7 @@ const settingsSections: Array<{
 }> = [
   { id: "publishing", label: "Publishing", icon: Cloud },
   { id: "deploy-history", label: "Deploy history", icon: RefreshCw },
+  { id: "custom-domain", label: "Custom domain", icon: Globe },
   { id: "link-defaults", label: "Link defaults", icon: Link2 },
   { id: "analytics", label: "Analytics", icon: BarChart3 }
 ];
@@ -519,6 +530,7 @@ export function App() {
                     onToggleCloudflareSync={(enabled) =>
                       setCloudflareSyncEnabled.mutate(enabled)
                     }
+                    workers={status.data?.config.workers}
                   />
                 </motion.div>
               ) : (
@@ -567,6 +579,8 @@ export function App() {
                     onRequestDelete={setPendingDelete}
                     onRequestRevokeAll={setPendingRevoke}
                   />}
+                  {selectedReport ? <DeliveryPicker report={selectedReport} workers={status.data?.config.workers} /> : null}
+                  {selectedReport?.publications.filter((publication) => publication.backend === "workers").map((publication) => <WorkerPublicationPanel key={publication.token} publication={publication} />)}
                 </motion.div>
               )}
           </main>
@@ -1332,6 +1346,17 @@ function PageWorkspace({
     .reverse()
     .find((publication) => publication.kind === "snapshot" && publication.publicUrl);
   const isPublishingThisReport = publishPending && publishingReportId === report.id;
+  // The host this link is actually served from — the custom domain once it is
+  // live, otherwise the Cloudflare-assigned one. Read off the link rather than
+  // the setting so a link published before a domain change reports honestly.
+  const publicationHost = (() => {
+    if (!latestSnapshot?.publicUrl) return "—";
+    try {
+      return new URL(latestSnapshot.publicUrl).host;
+    } catch {
+      return "—";
+    }
+  })();
   const needsBuild = report.kind === "folder" && report.buildCommand && report.buildStatus !== "ready";
   const hasActiveLinks = activePublications.length > 0;
   // Only block publishing once we actually know Cloudflare is not connected;
@@ -1515,7 +1540,10 @@ function PageWorkspace({
                 </div>
               ) : null}
               <SettingsRow label="Expires" value={latestSnapshot?.expiresAt ? "Custom" : "Never"} />
-              <SettingsRow label="Custom domain" value="Not set" />
+              {/* The domain is a property of the Pages target, not of one
+                  report, so it is managed in Settings. Show the host this
+                  link actually uses rather than restating the setting. */}
+              <SettingsRow label="Link host" value={publicationHost} />
             </div>
           </section>
 
@@ -2021,7 +2049,8 @@ function SettingsView({
   defaultExpiry,
   cloudflareSyncEnabled,
   cloudflareSyncPending,
-  onToggleCloudflareSync
+  onToggleCloudflareSync,
+  workers
 }: {
   reports: Report[];
   cloudflare: CloudflareStatus | undefined;
@@ -2032,6 +2061,7 @@ function SettingsView({
   cloudflareSyncEnabled: boolean;
   cloudflareSyncPending: boolean;
   onToggleCloudflareSync: (enabled: boolean) => void;
+  workers: import("@/lib/types").AppConfig["workers"];
 }) {
   return (
     <div className="h-full overflow-y-auto scroll-smooth bg-background">
@@ -2053,6 +2083,7 @@ function SettingsView({
             autoSyncPending={cloudflareSyncPending}
             onToggleAutoSync={onToggleCloudflareSync}
           />
+          <div className="mt-4"><WorkerConnectionCard workers={workers} /></div>
         </section>
         <section
           id={settingsSectionId("deploy-history")}
@@ -2060,6 +2091,13 @@ function SettingsView({
           className="scroll-mt-5"
         >
           <DeployHistory connected={connected} />
+        </section>
+        <section
+          id={settingsSectionId("custom-domain")}
+          aria-label="Custom domain"
+          className="scroll-mt-5"
+        >
+          <CustomDomainCard cloudflareReady={connected} />
         </section>
         <section
           id={settingsSectionId("link-defaults")}

@@ -10,9 +10,12 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
 import {
+  addCloudflarePagesDomain,
   createConfigStore,
+  createReportStore,
   deleteCloudflarePagesDeployment,
   deployCloudflarePagesSite,
+  getCloudflarePagesDomain,
   getCloudflarePagesStatus,
   getGoalStatus,
   listCloudflarePagesDeployments,
@@ -20,6 +23,8 @@ import {
   pruneCloudflarePagesDeployments,
   publishGoalProgress,
   publishReportSnapshot,
+  rollbackWorkerPublication,
+  removeCloudflarePagesDomain,
   setupCloudflareFeedback,
   setupCloudflarePages,
   startServers,
@@ -469,6 +474,7 @@ const VALUE_FLAGS = new Set([
   "account",
   "account-id",
   "branch",
+  "backend",
   "context-id",
   "data-dir",
   "expires",
@@ -477,14 +483,19 @@ const VALUE_FLAGS = new Set([
   "label",
   "item-key",
   "mode",
+  "origin",
+  "owner",
+  "owner-id",
   "output",
   "password",
   "path-token",
   "port",
   "project",
   "project-name",
+  "profile",
   "public-port",
   "slug",
+  "token",
   "update"
 ]);
 
@@ -608,6 +619,69 @@ function printStatusResult(result, json) {
     console.log(`Account: ${result.cloudflare.accountName}`);
   }
   console.log(`URL: ${result.cloudflare.baseUrl}`);
+}
+
+function printDomainResult(result, json) {
+  if (json) {
+    console.log(JSON.stringify({ ok: true, ...result }));
+    return;
+  }
+  const domain = result.customDomain;
+  if (!domain) {
+    console.log("Custom domain: not set");
+    console.log(`URL: ${result.publicBaseUrl}`);
+    if (result.removed) {
+      console.log(`Removed ${result.removed}.`);
+    }
+    if (result.removedRemotely) {
+      console.log(
+        `${result.removedRemotely} is no longer attached at Cloudflare; links fall back to the pages.dev origin.`
+      );
+    }
+  } else {
+    console.log(`Custom domain: ${domain.name} (${domain.status})`);
+    console.log(`URL: ${result.publicBaseUrl}`);
+    if (result.adopted) {
+      console.log("Adopted the domain already attached to this project at Cloudflare.");
+    }
+    if (domain.error) {
+      console.log(`Cloudflare reports: ${domain.error}`);
+    }
+    if (domain.status !== "active") {
+      // Links keep pointing at pages.dev until Cloudflare serves the hostname,
+      // so say so rather than let the operator assume it is live.
+      console.log("Links keep using the pages.dev origin until the domain is active.");
+      // Which half is outstanding, so a domain sitting at pending for an hour
+      // is not just "pending" with no way to tell what to fix.
+      if (result.progress?.validation) {
+        console.log(`DNS validation: ${result.progress.validation}`);
+      }
+      if (result.progress?.verification) {
+        console.log(`Certificate: ${result.progress.verification}`);
+      }
+      if (result.dns?.instructions) {
+        console.log("");
+        console.log(result.dns.instructions);
+      }
+    }
+  }
+  if (result.rebased > 0) {
+    console.log(`Re-hosted ${result.rebased} existing link${result.rebased === 1 ? "" : "s"}.`);
+  }
+  if (result.staleMetadata > 0) {
+    console.log(
+      `${result.staleMetadata} live page${result.staleMetadata === 1 ? "" : "s"} still ` +
+        "carry the previous origin in their social metadata. Re-publish to refresh it."
+    );
+  }
+  for (const name of result.unadopted || []) {
+    // Actionable: `domain add <name>` adopts an already-attached domain rather
+    // than trying to create it again.
+    console.log(
+      `Also attached at Cloudflare but not tracked by Pagecast: ${name} ` +
+        `(\`pagecast pages domain add ${name}\` adopts it)`
+    );
+  }
 }
 
 function printDeploymentsResult(result, json) {
@@ -990,6 +1064,7 @@ async function publish(args) {
       mode: optionValue(parsed, "mode"),
       newLink: parsed.flags.has("new-link"),
       update: optionValue(parsed, "update"),
+      backend: optionValue(parsed, "backend") || "pages",
       nonInteractive: parsed.flags.has("non-interactive"),
       env: process.env,
       dataDir
@@ -1010,6 +1085,70 @@ async function publish(args) {
   } catch (error) {
     printError(error, json);
   }
+}
+
+async function workers(args) {
+  const [subcommand, ...rest] = args;
+  const parsed = parseFlags(rest);
+  const json = wantsJson(parsed);
+  const configStore = createConfigStore({ dataDir });
+  try {
+    await configStore.init();
+    if (subcommand === "connect") {
+      const result = await configStore.connectWorker({
+        origin: optionValue(parsed, "origin"), ownerId: optionValue(parsed, "owner", "owner-id"),
+        token: optionValue(parsed, "token"), allowLoopbackHttp: parsed.flags.has("allow-loopback-http")
+      });
+      const profile = result.workers.profiles.find((item) => item.profileId === result.workers.activeProfileId);
+      console.log(json ? JSON.stringify({ ok: true, worker: profile }) : `Connected Worker: ${profile.origin}`);
+      return;
+    }
+    if (subcommand === "disconnect") {
+      const result = await configStore.disconnectWorker(optionValue(parsed, "profile") || undefined);
+      console.log(json ? JSON.stringify({ ok: true, workers: result.workers }) : "Worker connection removed.");
+      return;
+    }
+    if (subcommand === "status") {
+      const { profile, client } = await configStore.workerClient(optionValue(parsed, "profile") || undefined);
+      const capability = await client.capabilities();
+      const result = { origin: profile.origin, ownerId: profile.ownerId, health: { ok: true, checkedAt: new Date().toISOString(), ...capability } };
+      console.log(json ? JSON.stringify({ ok: true, worker: result }) : `Worker ready: ${result.origin}`);
+      return;
+    }
+    const store = createReportStore({ dataDir });
+    await store.init({ persist: false });
+    const publicationToken = parsed.positionals[0] || "";
+    const match = store.findPublication(publicationToken);
+    if (subcommand === "migrate") {
+      if (!match || match.publication.target?.backend === "workers" || match.report.importedFromCloudflare || !match.report.sourcePath) {
+        throw { message: "This Pages publication has no recoverable local source and remains Pages-only.", statusCode: 409 };
+      }
+      const migrationPassword = optionValue(parsed, "password");
+      if (match.report.passwordProtected && migrationPassword.length < 12) {
+        throw { message: "Migrating a protected Pages publication requires a new Worker --password of at least 12 characters.", statusCode: 400 };
+      }
+      const result = await publishReportSnapshot({ path: match.report.sourcePath, label: match.publication.label, backend: "workers", newLink: true, password: migrationPassword, expiresAt: match.publication.expiresAt || null, linkKind: match.publication.drop === true ? "public" : "unlisted", drop: match.publication.drop === true, attachToReportId: match.report.id, dataDir, workspaceId: homeInitialization?.workspaceId || dataDir });
+      console.log(json ? JSON.stringify({ ok: true, ...result, preservedPagesUrl: match.publication.publicUrl }) : `Migrated to Worker: ${result.url}\nPages link preserved: ${match.publication.publicUrl}`);
+      return;
+    }
+    if (!match?.publication?.target || match.publication.target.backend !== "workers") {
+      throw { message: "That publication is not a Worker-backed Pagecast link.", statusCode: 404 };
+    }
+    const { client } = await configStore.workerClient(match.publication.target.profileId);
+    if (subcommand === "versions") {
+      const result = await client.listVersions(match.publication.target.publicationId);
+      console.log(json ? JSON.stringify({ ok: true, ...result }) : result.versions.map((version) => `${version.versionNumber}\t${version.id}\t${version.status}`).join("\n"));
+      return;
+    }
+    if (subcommand === "rollback") {
+      const versionId = parsed.positionals[1] || "";
+      if (!versionId) throw { message: "Usage: pagecast workers rollback <publication-token> <version-id>", statusCode: 400 };
+      const result = await rollbackWorkerPublication({ token: publicationToken, versionId, dataDir });
+      console.log(json ? JSON.stringify({ ok: true, ...result }) : `Rolled back ${publicationToken}.`);
+      return;
+    }
+    throw { message: `Unknown workers command: ${subcommand || ""}`, statusCode: 400 };
+  } catch (error) { printError(error, json); }
 }
 
 async function mcp(args) {
@@ -1085,6 +1224,11 @@ async function pages(args) {
       return;
     }
 
+    if (subcommand === "domain") {
+      await pagesDomain(parsed.positionals, parsed);
+      return;
+    }
+
     if (subcommand === "deploy") {
       await deploySite(rest);
       return;
@@ -1098,6 +1242,49 @@ async function pages(args) {
     console.error(`Unknown pages command: ${[subcommand, ...parsed.positionals].filter(Boolean).join(" ")}\n`);
     usage();
     process.exit(1);
+  } catch (error) {
+    printError(error, json);
+  }
+}
+
+// `pagecast pages domain [add <domain> | status | remove [<domain>]]`.
+// Bare `domain` and `domain status` are the same reconcile-and-report call, so
+// checking on a pending domain is the obvious thing to type.
+async function pagesDomain(positionals, parsed) {
+  const [subcommand, ...rest] = positionals;
+  const json = wantsJson(parsed);
+
+  try {
+    if (subcommand === "add") {
+      const domain = rest[0];
+      if (!domain) {
+        printError({ message: "Usage: pagecast pages domain add <domain>", statusCode: 400 }, json);
+        return;
+      }
+      printDomainResult(await addCloudflarePagesDomain({ domain, dataDir }), json);
+      return;
+    }
+
+    if (subcommand === "remove") {
+      printDomainResult(
+        await removeCloudflarePagesDomain({ domain: rest[0] || "", dataDir }),
+        json
+      );
+      return;
+    }
+
+    if (subcommand === "status" || subcommand === "list" || !subcommand) {
+      printDomainResult(await getCloudflarePagesDomain({ dataDir }), json);
+      return;
+    }
+
+    printError(
+      {
+        message: `Unknown domain command: ${subcommand}. Use add, status, or remove.`,
+        statusCode: 400
+      },
+      json
+    );
   } catch (error) {
     printError(error, json);
   }
@@ -1345,17 +1532,25 @@ function usage() {
       "  pagecast background service install|uninstall|status Keep Pagecast running after login/restart (macOS)",
       "  pagecast setup-local-url [--yes]                     Use http://pagecast.localhost and install the login service (macOS)",
       "  pagecast local-url install|remove|status [--yes]     Manage the no-port local URL redirect (macOS)",
-      "  pagecast publish <path> [--context-id <id>] [--new-link|--update <publication>] [--non-interactive] [--json]",
+      "  pagecast publish <path> [--backend pages|workers] [--context-id <id>] [--new-link|--update <publication>] [--non-interactive] [--json]",
       "                                                        Publish an HTML/Markdown snapshot",
       "  pagecast publish --path-token <token> [publish options]   Publish an opaque hook-selected path",
       "  pagecast publish site <dir> --project <name> [--json] Deploy a static folder to Pages",
       "  pagecast pages setup [--project <name>] [--json]      Connect and prepare Cloudflare Pages",
       "  pagecast pages status [--json]                        Show Cloudflare Pages configuration",
       "  pagecast pages projects list [--json]                 List Cloudflare Pages projects",
+      "  pagecast pages domain add <domain> [--json]           Point your own domain at published links",
+      "  pagecast pages domain status [--json]                 Show custom domain and DNS setup",
+      "  pagecast pages domain remove [<domain>] [--json]      Detach the custom domain",
       "  pagecast pages deploy <dir> --project <name> [--json] Deploy a static folder to Pages",
       "  pagecast pages deployments list [--json]              List Cloudflare Pages deployment snapshots",
       "  pagecast pages deployments delete <id> [--force] [--json]  Remove one deployment snapshot",
       "  pagecast pages deployments prune --keep <N> [--yes] [--json]  Keep the N newest, remove the rest",
+      "  pagecast workers connect --origin <https://...> --owner <id> --token <token> [--json]",
+      "  pagecast workers status|disconnect [--json]             Inspect or remove the Worker connection",
+      "  pagecast workers versions <publication-token> [--json]   List immutable Worker versions",
+      "  pagecast workers rollback <publication-token> <version-id> [--json]",
+      "  pagecast workers migrate <pages-publication-token> [--password <new-password>] [--json]",
       "  pagecast feedback setup [--account <id>] [--json]     Set up reactions + view analytics",
       "  pagecast feedback status [--json]                     Show feedback configuration",
       "  pagecast goal publish <file>|--path-token <token> [--slug goal] [--json]",
@@ -1380,6 +1575,9 @@ async function run() {
   }
 
   homeInitialization = await initializeCliHome();
+  if (homeInitialization?.legacyStagingError) {
+    process.stderr.write(`Warning: ${homeInitialization.legacyStagingError}\n`);
+  }
 
   // The telemetry command manages its own state; don't emit an event for it
   // (avoids phoning home on the very command used to opt out).
@@ -1407,6 +1605,11 @@ async function run() {
 
   if (command === "pages") {
     await pages(rest);
+    return;
+  }
+
+  if (command === "workers") {
+    await workers(rest);
     return;
   }
 

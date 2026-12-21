@@ -1,21 +1,23 @@
 # Pagecast
 
-> Local-first CLI and app for previewing HTML/Markdown reports and static web projects, then publishing them to Cloudflare Pages URLs.
+> Free, open-source, local-first CLI and app for previewing HTML/Markdown reports and static web projects, then publishing them to your own Cloudflare account through Cloudflare Pages (default) or an optional self-hosted Pagecast Worker. The open alternative to Claude Artifacts and Codex Sites, for Pi, OpenCode, Command Code, Amp, Claude Code, Codex, and any Agent Skills or MCP harness.
 
 ## Links
 
 - Website: https://pagecasthq.pages.dev/
 - GitHub: https://github.com/Amal-David/pagecast
 - README: https://github.com/Amal-David/pagecast/blob/main/README.md
+- Worker operator guide: https://github.com/Amal-David/pagecast/blob/main/worker/README.md
 - Skills.sh: https://www.skills.sh/amal-david/pagecast/publish-report
-- Codex skill: https://github.com/Amal-David/pagecast/tree/main/.codex/skills/publish-report
-- Portable agent skill: https://github.com/Amal-David/pagecast/blob/main/plugin/skills/publish-report/SKILL.md
+- Portable agent skill: https://github.com/Amal-David/pagecast/blob/main/.codex/skills/publish-report/SKILL.md
+- Claude Code plugin skill: https://github.com/Amal-David/pagecast/blob/main/plugin/skills/publish-report/SKILL.md
 
 ## Install
 
 - One-command app: `npx pagecast`
-- Agent skill: `npx skills add https://github.com/amal-david/pagecast --skill publish-report`
+- Agent skill: `npx skills add https://github.com/amal-david/pagecast --skill publish-report -g`
 - From source: `git clone https://github.com/Amal-David/pagecast.git && cd pagecast && npm start`
+- Optional Worker backend: deploy `worker/` with Cloudflare's Deploy to Cloudflare button or `npm run deploy` inside `worker/`.
 
 ## Command discovery
 
@@ -28,6 +30,14 @@ Use `pagecast --help` to confirm the current interface.
 - Publish an HTML report snapshot: `npx pagecast publish "/absolute/path/report.html" --json`
 - Publish Markdown as a page: `npx pagecast publish "/absolute/path/report.md" --json`
 - Publish a built app entry as a share link: `npx pagecast publish "/absolute/path/dist/index.html" --json`
+- Publish through a connected Pagecast Worker: `npx pagecast publish "/absolute/path/dist/index.html" --backend workers --json`
+- Add a Pages custom domain: `npx pagecast pages domain add docs.example.com --json`
+- Check custom domain DNS/certificate status: `npx pagecast pages domain status --json`
+- Remove the Pages custom domain: `npx pagecast pages domain remove --json`
+- Connect a Pagecast Worker: `npx pagecast workers connect --origin https://worker.example --owner OWNER --token pcv2_... --json`
+- Inspect Worker versions: `npx pagecast workers versions <token> --json`
+- Roll back a Worker publication: `npx pagecast workers rollback <token> <version-id> --json`
+- Migrate a Pages link beside a Worker: `npx pagecast workers migrate <token> --json`
 - Deploy a whole static folder to Pages: `npx pagecast pages deploy "/absolute/path/dist" --project pagecasthq --branch main --json`
 - Deploy without specifying a branch: `npx pagecast pages deploy "/absolute/path/dist" --project pagecasthq --json`
 - Equivalent high-level site deploy: `npx pagecast publish site "/absolute/path/dist" --project pagecasthq --branch main --json`
@@ -37,22 +47,27 @@ Use `pagecast --help` to confirm the current interface.
 - Delete one deployment snapshot: `npx pagecast pages deployments delete <id> --json`
 - Prune old snapshots, keeping the newest N: `npx pagecast pages deployments prune --keep 5 --yes --json`
 - Run local MCP over stdio: `npx pagecast mcp`
+- Run the remote Worker MCP endpoint: `https://YOUR-WORKER/mcp` with an expiring scoped `pcv2_...` token.
 
 ## Notes for agents
 
 - Never publish without explicit user confirmation; publishing creates a public URL.
 - Prefer `--json` for automation.
 - Use absolute paths.
-- Use `publish <file>` for new shareable `/p/<token>/` links.
+- Use `publish <file>` for new shareable `/p/<token>/` links. Pages is the default backend.
+- Use `publish --backend workers` only when the user has connected a Pagecast Worker and asked for it.
 - Use `publish site` or `pages deploy` only when the user intends to deploy a whole static folder to a named Cloudflare Pages project.
 - Direct site deploys replace the target Pages project contents.
 - `--branch` is optional for direct site deploys; Pagecast uses `main` by default.
+- Custom domains on Pages move links only once Cloudflare reports the domain active; pages.dev keeps working and is not access control.
+- Pages and Worker publications send noindex robots headers; those headers are advisory, not privacy.
 - Do not call raw `npx wrangler pages deploy` unless Pagecast is unavailable or the user explicitly asks for Wrangler.
 - `pages deployments delete`/`prune` permanently remove whole-site snapshots; confirm with the user first. The live deployment is protected and `prune` requires `--keep <N>` plus `--yes` for non-interactive runs.
-- MCP tools: `status`, `list_pages`, `publish_file`, `publish_content`, and `revoke_publication`.
+- Local MCP tools: `status`, `list_pages`, `publish_file`, `publish_content`, `revoke_publication`, `custom_domain`.
 - Prefer MCP `publish_content`; MCP `publish_file` excludes sibling assets unless called with `includeAssets: true` and `confirmAssets: true`.
 - MCP `revoke_publication` requires `confirm: true` in the tool arguments.
-- Keep the Pagecast admin API loopback-only. Hosted HTTP MCP and VPN-only publishing are follow-up hardening work, not part of the first MCP surface.
+- Keep the Pagecast admin API loopback-only. Hosted HTTP MCP and VPN-only publishing are not part of the default local surface; the optional Worker exposes its own authenticated remote MCP at `/mcp`.
+- The optional Worker requires operator-provided secrets (`ADMIN_TOKEN`, `TOKEN_HASH_KEY`, `ANALYTICS_HMAC_KEY`, `COOKIE_SIGNING_KEY`, `WEBHOOK_SIGNING_KEY`) and `CONTENT_ORIGIN` before password or grant-protected delivery works.
 
 ## Error handling
 

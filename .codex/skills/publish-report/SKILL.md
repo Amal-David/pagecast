@@ -1,7 +1,7 @@
 ---
 name: publish-report
-description: Publish local HTML, Markdown, or built static web projects with Pagecast as shareable public URLs. Use whenever Codex creates or finishes an .html, .htm, .md, .markdown, or static build output that a person could share (a report, plan, doc, dashboard, or analysis) — proactively offer to publish it without being asked — and whenever the user asks to publish, share, make a public link for, or send a local report/doc/dashboard/web project from terminal, Codex CLI, or Codex desktop.
-version: 0.7.1
+description: Publish local HTML, Markdown, or built static web projects with Pagecast as shareable public URLs. Use whenever your coding agent finishes an .html, .htm, .md, .markdown, or static build output that a person could share (a report, plan, doc, dashboard, or analysis) — proactively offer to publish it without being asked — and whenever the user asks to publish, share, make a public link for, or send a local report/doc/dashboard/web project from a terminal harness such as Pi, OpenCode, Command Code, Amp, Claude Code, or Codex.
+version: 0.8.0
 ---
 
 # Publish with Pagecast
@@ -203,7 +203,7 @@ npx pagecast pages deploy "/absolute/path/to/dist" --project "project-name" --br
 If the user does not specify a branch, omit `--branch`; Pagecast deploys to
 `main`.
 
-## Codex usage notes
+## Harness notes
 
 - Always pass an **absolute** path (resolve relative paths against the cwd first).
 - Publish from a dedicated artifact folder or finished `dist`/`build`/`out` export.
@@ -216,6 +216,6 @@ If the user does not specify a branch, omit `--branch`; Pagecast deploys to
 - The first interactive publish starts Wrangler login, creates the Home, and
   resumes automatically.
 - If the user asks only for a command, provide it instead of running it. If they
-  explicitly ask Codex to publish with Pagecast, run it immediately.
+  explicitly ask the agent to publish with Pagecast, run it immediately.
 - Re-running `publish` for the same item and agent context updates the same URL.
   Use `--new-link` only when the user asks for another URL.
