@@ -1,6 +1,6 @@
 # Pagecast
 
-> Local-first CLI and app for previewing HTML/Markdown reports and static web projects, then publishing them to Cloudflare Pages URLs.
+> Free, open-source, local-first CLI and app for previewing HTML/Markdown reports and static web projects, then publishing them to your own Cloudflare Pages account. The open alternative to Claude Artifacts and Codex Sites, for Pi, OpenCode, Command Code, Amp, Claude Code, Codex, and any Agent Skills or MCP harness.
 
 ## Links
 
@@ -8,13 +8,13 @@
 - GitHub: https://github.com/Amal-David/pagecast
 - README: https://github.com/Amal-David/pagecast/blob/main/README.md
 - Skills.sh: https://www.skills.sh/amal-david/pagecast/publish-report
-- Codex skill: https://github.com/Amal-David/pagecast/tree/main/.codex/skills/publish-report
-- Portable agent skill: https://github.com/Amal-David/pagecast/blob/main/plugin/skills/publish-report/SKILL.md
+- Portable agent skill: https://github.com/Amal-David/pagecast/blob/main/.codex/skills/publish-report/SKILL.md
+- Claude Code plugin skill: https://github.com/Amal-David/pagecast/blob/main/plugin/skills/publish-report/SKILL.md
 
 ## Install
 
 - One-command app: `npx pagecast`
-- Agent skill: `npx skills add https://github.com/amal-david/pagecast --skill publish-report`
+- Agent skill: `npx skills add https://github.com/amal-david/pagecast --skill publish-report -g`
 - From source: `git clone https://github.com/Amal-David/pagecast.git && cd pagecast && npm start`
 
 ## Command discovery

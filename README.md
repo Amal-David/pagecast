@@ -1,22 +1,73 @@
 # Pagecast
 
-Preview local HTML reports, Markdown docs, and static mini apps, then publish
-them to shareable Cloudflare Pages URLs — from the terminal or your coding agent.
+**The open publish button for coding agents.** Preview HTML, Markdown, and
+static mini apps locally, then publish them to a link on your own Cloudflare
+account — from Pi, OpenCode, Command Code, Amp, Claude Code, Codex, or any
+harness that speaks Agent Skills or MCP.
 
 **Site:** <https://pagecasthq.pages.dev/> ·
 **Agent skill:** [`publish-report` on Skills.sh](https://www.skills.sh/amal-david/pagecast/publish-report) ·
 **Architecture:** [ARCHITECTURE.md](ARCHITECTURE.md)
 
 <p align="center">
-  <img src="media/admin.png" alt="Pagecast admin UI: published reports with per-page password protection" width="900">
+  <img src="media/screenshots/workbench.png" alt="Pagecast admin UI: page list, live preview, and published link for a Launch Readiness Review report" width="960">
 </p>
 
-Pagecast is a local-first publishing tool for agent-generated reports and small
-static web projects: preview files, publish, re-sync, rename links,
-password-protect pages, and revoke URLs — from a local admin UI or headless
-`pagecast` commands. Good fits: HTML reports and dashboards, Markdown docs and
-plans, static mini apps from `dist`/`build`/`out`. Not a fit: server-rendered
-apps that need a running backend (export static assets first).
+Most agent output dies as a file path. Pagecast gives it an address.
+
+Claude Artifacts and Codex Sites showed how well a publish button fits inside a
+chat — and what it cannot do. Both live inside one vendor's product, on that
+vendor's domain, on that vendor's terms. If you run Pi, OpenCode, Command Code,
+or Amp, you have the same agent and none of the canvas: the report sits in
+`~/…/report.html`, one `file://` away from being useful to anyone else.
+
+Pagecast closes that gap without asking you to change harnesses or hand your
+pages to another host. One local app, one portable skill file (or a stdio MCP
+server), and any agent that can run a shell command can publish an HTML report,
+a Markdown doc, or a built static mini app to your Cloudflare Pages account. No
+Pagecast account, no hosted content store, no lock-in. MIT licensed.
+
+## What it replaces
+
+| | Claude Artifacts | Codex / ChatGPT Sites | Pagecast |
+| --- | --- | --- | --- |
+| **Works from** | Claude | Codex and ChatGPT | Pi, OpenCode, Command Code, Amp, Claude Code, Codex — or anything with Agent Skills or MCP |
+| **Page lives on** | claude.ai | OpenAI-managed hosting | Your Cloudflare Pages account |
+| **Cost** | Tied to a Claude plan | Paid ChatGPT plans; hosting terms are OpenAI's to set | Free and open source; runs on Cloudflare's free Pages tier |
+| **Your own domain** | No | Vendor-managed | Add a custom domain in Cloudflare |
+| **Access control** | Vendor sharing options; many viewers need a sign-in | Workspace, invited viewers, or public sharing per admin settings | Unlisted link by default; optional edge password, expiry, and revoke |
+| **After publishing** | Unpublish from the chat | Managed in ChatGPT | Re-sync the same URL, rename, deploy history, revoke; CLI, dashboard, MCP, Chrome extension |
+
+Vendor details reflect publicly documented behavior as of December 2026 and can
+change — check their docs. Pagecast is not affiliated with, or endorsed by,
+Anthropic, OpenAI, or Cloudflare.
+
+## What you get
+
+- **A real URL on infrastructure you own.** Every publish creates an immutable
+  Cloudflare Pages deployment in your account. Attach your own domain there
+  whenever you like.
+- **HTML, Markdown, and static mini apps.** Hand it a polished HTML report, a
+  plain `.md` file, or the `dist`/`build`/`out` folder from a small web project.
+- **Unlisted by default.** New links pair a memorable label with a 128-bit
+  suffix. Renaming to a short public slug or sharing a password-gated link are
+  deliberate choices; unlisted is not private.
+- **A local workbench.** Live desktop/mobile preview, publish and re-sync in
+  place, rename with redirects, edit in-app, auto-sync source files, password
+  protection, expiry, deploy history, and revoke.
+- **Quiet analytics.** Optional cookieless Activity shows views, anonymous
+  uniques, and coarse geo/device/referrer for the last 30 days. Raw IPs are
+  never stored.
+- **Every way to ask.** Use the dashboard, headless `pagecast` commands with
+  `--json`, the `publish-report` agent skill, the stdio MCP server, the Chrome
+  extension, or opt-in browser WebMCP.
+
+<p align="center">
+  <img src="media/screenshots/activity.png" alt="Pagecast Activity view with views, anonymous uniques, and recent access events" width="900">
+</p>
+<p align="center">
+  <img src="media/screenshots/deploy-history.png" alt="Pagecast Settings: deploy history with snapshot list and cleanup controls" width="700">
+</p>
 
 ## Quick Start
 
@@ -72,6 +123,65 @@ After updating to 0.7.1, restart running Pagecast processes so they load the
 bundled staging cleanup helper. Saved publications and deployed copies are
 retained. Source checkouts must build the helper before starting Pagecast; see
 [Development](#development).
+
+## Use From Your Harness
+
+Pagecast ships a portable Agent Skills file and a local stdio MCP server. Pick
+whichever fits your harness; both run the same local CLI and write to the same
+Pagecast Home.
+
+**Install the skill for every detected agent** (Skills CLI):
+
+```sh
+npx skills add https://github.com/amal-david/pagecast --skill publish-report -g
+```
+
+Or name the harnesses explicitly:
+
+```sh
+npx skills add https://github.com/amal-david/pagecast --skill publish-report -g \
+  -a pi -a opencode -a command-code -a amp -a codex -a claude-code
+```
+
+**Or drop the skill into the shared Agent Skills folder** that Pi, OpenCode,
+Amp, Command Code, and other harnesses already read:
+
+```sh
+git clone --depth 1 https://github.com/Amal-David/pagecast.git /tmp/pagecast
+mkdir -p ~/.agents/skills
+cp -R /tmp/pagecast/.codex/skills/publish-report ~/.agents/skills/
+```
+
+| Harness | Where it looks | How to invoke |
+| --- | --- | --- |
+| **Pi** | `~/.agents/skills/`, `~/.pi/agent/skills/`, `.agents/skills/`, `.pi/skills/` | Ask, or `/skill:publish-report` |
+| **OpenCode** | `~/.agents/skills/`, `~/.config/opencode/skills/`, `.opencode/skills/` | Ask, or mention the skill by name |
+| **Command Code** | `~/.agents/skills/`, `~/.commandcode/skills/`, `.commandcode/skills/` | Ask, or `/publish-report` |
+| **Amp** | `~/.agents/skills/`, `~/.config/agents/skills/`, `.agents/skills/` | Ask; or `amp skill add <path-to-skill> --global` |
+| **Claude Code** | `~/.claude/skills/`, `.claude/skills/`, or the plugin below | Ask, or `/publish-report` |
+| **Codex** | `~/.agents/skills/`, `~/.codex/skills/`, `.codex/skills/` | Ask, or `$publish-report` |
+| **Anything else** | Any Agent Skills folder, or MCP | See [Use Through MCP](#use-through-mcp) |
+
+The skill teaches the agent to offer once when it finishes a shareable
+HTML/Markdown file, and to publish immediately on an explicit "Publish this as a
+Pagecast" instruction. An explicit request is treated as consent; a proactive
+suggestion still asks first. It also covers `--expires`, `--label`, `--new-link`,
+`--update`, and the live goal-progress page.
+
+Claude Code's plugin adds the report-detection hook on top of the skill:
+
+```sh
+/plugin marketplace add Amal-David/pagecast
+/plugin install pagecast@pagecast
+```
+
+Codex-native copy, if you prefer `~/.codex/skills/`:
+
+```sh
+cp -R .codex/skills/publish-report ~/.codex/skills/    # from a clone
+```
+
+More detail in [plugin/README.md](plugin/README.md).
 
 ## Publish From The Terminal
 
@@ -180,27 +290,6 @@ recovery on a later startup. Saved publication snapshots and last-deployed
 copies are retained; failed source copies or direct-site deployments keep the
 last committed copy.
 
-## Use From Coding Agents
-
-Pagecast ships a Codex-native skill and a portable Agent-Skills file. An
-explicit "Publish this as a Pagecast" instruction publishes immediately; a
-proactive agent suggestion still asks once.
-
-```sh
-# Skills.sh (Codex, Claude Code, Cursor, Gemini CLI, and other supported agents)
-npx skills add https://github.com/amal-david/pagecast --skill publish-report
-
-# Claude Code plugin (includes the report-detection hook)
-/plugin marketplace add Amal-David/pagecast
-/plugin install pagecast@pagecast
-
-# Manual install from a clone
-cp -R .codex/skills/publish-report ~/.codex/skills/                              # Codex
-cp plugin/skills/publish-report/SKILL.md /path/to/your-agent/skills/publish-report/SKILL.md  # any agent
-```
-
-More detail in [plugin/README.md](plugin/README.md).
-
 ## Use Through MCP
 
 Pagecast can run as a Model Context Protocol server, so MCP-capable agents can
@@ -286,6 +375,14 @@ running). Load `extension/` from a source checkout — or the
 via `chrome://extensions` → **Developer mode** → **Load unpacked**, then enable
 **"Allow access to file URLs"**. See [extension/README.md](extension/README.md).
 
+## Browser-native WebMCP publishing
+
+The local dashboard offers an opt-in WebMCP preview on supported Chrome builds.
+Agents can check publication capabilities and submit new HTML or Markdown; each
+publication requires source review and explicit confirmation before upload.
+The workflow reuses Pagecast's existing publisher and does not expose local
+files or paths. See [WebMCP setup, permissions and validation](WEBMCP.md).
+
 ## Admin UI Features
 
 - Add `.html`/`.md` files by path or `file:///…` URL, deployable static folders,
@@ -357,11 +454,3 @@ privately via [SECURITY.md](SECURITY.md).
 ## License
 
 MIT — see [LICENSE](LICENSE).
-
-### Browser-native WebMCP publishing
-
-The local dashboard offers an opt-in WebMCP preview on supported Chrome builds.
-Agents can check publication capabilities and submit new HTML or Markdown; each
-publication requires source review and explicit confirmation before upload.
-The workflow reuses Pagecast's existing publisher and does not expose local
-files or paths. See [WebMCP setup, permissions and validation](WEBMCP.md).

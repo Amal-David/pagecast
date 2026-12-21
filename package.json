@@ -2,7 +2,7 @@
   "name": "pagecast",
   "version": "0.7.1",
   "type": "module",
-  "description": "Preview local HTML reports and static mini apps, then publish them to shareable URLs.",
+  "description": "Open publish button for coding agents: preview and publish HTML, Markdown, and static mini apps to your own Cloudflare Pages account. Alternative to Claude Artifacts and Codex Sites, for Pi, OpenCode, Command Code, Amp, Codex, Claude Code, and any Agent Skills or MCP harness.",
   "license": "MIT",
   "homepage": "https://pagecasthq.pages.dev/",
   "repository": {
@@ -24,7 +24,13 @@
     "codex",
     "claude-code",
     "ai-agents",
-    "agent-skill"
+    "agent-skill",
+    "pi",
+    "opencode",
+    "command-code",
+    "amp",
+    "cli",
+    "artifacts"
   ],
   "bin": {
     "pagecast": "src/cli.js"
