@@ -1,7 +1,7 @@
 ---
 name: publish-report
 description: Publish local HTML, Markdown, or built static web projects with Pagecast as shareable public URLs. Use whenever your coding agent finishes an .html, .htm, .md, .markdown, or static build output that a person could share (a report, plan, doc, dashboard, or analysis) — proactively offer to publish it without being asked — and whenever the user asks to publish, share, make a public link for, or send a local report/doc/dashboard/web project from a terminal harness such as Pi, OpenCode, Command Code, Amp, Claude Code, or Codex.
-version: 0.7.1
+version: 0.8.0
 ---
 
 # Publish with Pagecast

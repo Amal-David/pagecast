@@ -155,9 +155,11 @@ a separate project unless that replacement is intentional.
 
 ## Supply chain and local execution
 
-- The root package has **no runtime npm dependencies**; the React admin UI is
-  prebuilt into `public/`. The standalone `worker/` package has its own pinned
-  runtime dependencies and lockfile because Cloudflare deploys it separately.
+- The root package has only two runtime dependencies, both pure JS/WASM for
+  local OG card rendering (`satori` and `@resvg/resvg-wasm`); the React admin UI
+  is prebuilt into `public/`. The standalone `worker/` package has its own
+  pinned runtime dependencies and lockfile because Cloudflare deploys it
+  separately.
 - Native and Docker publishing share the exact Wrangler `4.86.0` pin from
   `src/platform.js`. `PAGECAST_WRANGLER_VERSION_OVERRIDE` accepts only an exact
   version and is intended for tests or deliberate local compatibility work.

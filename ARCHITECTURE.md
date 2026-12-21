@@ -30,6 +30,11 @@ Consequences:
 - Pages remains the default backend. Selecting or migrating to Workers is an
   explicit per-publication decision, and migration leaves the Pages publication
   available as an independent recovery path.
+- A Pages custom domain is serving metadata: `pages.baseUrl` stays the
+  Cloudflare-assigned pages.dev origin used for ownership verification and
+  deploy reconciliation, while user-facing URLs use the custom domain only once
+  Cloudflare reports it active. It is not an access boundary; pages.dev keeps
+  serving the same pages, and password gates cover every hostname.
 
 ## Core invariants
 

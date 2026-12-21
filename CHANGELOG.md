@@ -3,13 +3,13 @@
 All notable changes to Pagecast are documented here. This project follows
 [semantic versioning](https://semver.org/).
 
-## Unreleased
+## 0.8.0 — 2026-12-21
 
 ### Added
 
-- **Hybrid Pagecast Worker backend** — Cloudflare Pages remains the default,
-  while each publication can opt into a separately deployed Worker backed by
-  D1, R2, a Durable Object, Queue, Cron, and static assets.
+- **Hybrid Pagecast Worker backend (beta)** — Cloudflare Pages remains the
+  default, while each publication can opt into a separately deployed Worker
+  backed by D1, R2, a Durable Object, Queue, Cron, and static assets.
 - **Immutable publication versions** — resumable bounded uploads, canonical R2
   manifests, context-aware upsert, activation, rollback, rename, revoke,
   restore, expiry, and durable idempotency receipts.
@@ -28,7 +28,6 @@ All notable changes to Pagecast are documented here. This project follows
 - **Deploy to Cloudflare template** — the standalone `worker/` package includes
   deploy-button metadata, operator documentation, local/remote migration
   commands, secret guidance, and a Wrangler dry-run check.
-
 - **Custom domains** — point your own hostname at published links from
   **Settings → Custom domain**, `pagecast pages domain add|status|remove`, or
   the `custom_domain` MCP tool. Links move to the domain only once Cloudflare
@@ -37,6 +36,37 @@ All notable changes to Pagecast are documented here. This project follows
   checks a pending domain is waiting on — DNS validation or certificate
   verification — and a domain already attached in Cloudflare's dashboard is
   adopted by name rather than re-created.
+- **Browser-native WebMCP publishing** — an opt-in preview in the local
+  dashboard lets supported Chrome builds expose publication capabilities and
+  accept HTML or Markdown only after source review and explicit per-call
+  confirmation. It reuses the existing publisher and exposes no local files or
+  paths.
+- **Relaunched README and website** — open-harness positioning as the free
+  alternative to Claude Artifacts and Codex Sites, setup paths for Pi, OpenCode,
+  Command Code, Amp, Claude Code, and Codex, Pages-vs-Worker comparisons,
+  Cloudflare limits as of December 2026, and refreshed workbench screenshots.
+
+### Changed
+
+- Pages publications send `X-Robots-Tag: noindex, nofollow` on static files and
+  Function responses; Worker publication responses send `noindex, nofollow,
+  noarchive`. These headers ask search engines to exclude content; they are not
+  access control, and existing sites need re-publishing or redeploying.
+- The landing social card and screenshots were rebuilt from the current
+  workbench, Activity view, deploy history, custom-domain settings, and Worker
+  connection settings.
+
+### Fixed
+
+- **Pagecast Home storage leaks** — tests isolate `HOME`/`USERPROFILE` so they
+  no longer register dead temporary workspaces; imported workspaces remove
+  pre-Home staging trees (`pages-site`, `pages-deploy`, `feedback-deploy`) once
+  they are safe to remove; and the Home registry prunes entries whose workspace
+  marker is missing or names a different id.
+- **Lease recovery race** — recovery claim cleanup is bounded so a late
+  recoverer cannot leak claim files or misreport a replacement lease on
+  Windows Node 20.
+
 ### Security
 
 - Worker credentials use a separate private file and never enter browser query
@@ -48,6 +78,9 @@ All notable changes to Pagecast are documented here. This project follows
 - Webhook destinations reject SSRF-prone targets. Worker mutation coordination,
   upload recovery, Queue leases, and global slug conflicts fail with durable,
   retryable state instead of ambiguous side effects.
+- A custom domain changes the serving hostname, not the access boundary; the
+  `pages.dev` host keeps serving the same pages, and password protection covers
+  every hostname the project answers on.
 
 ### Compatibility
 
@@ -56,6 +89,14 @@ All notable changes to Pagecast are documented here. This project follows
   does not revoke, replace, or cut over the Pages URL.
 - Live Worker deployment, custom-domain routing, Cloudflare Access policies,
   optional paid Browser bindings, and any Pages cutover remain operator actions.
+
+### Upgrade notes
+
+- Restart running Pagecast processes after updating so they load the current
+  bundled staging cleanup helper (source checkouts: `npm run build:native`).
+- Saved publications, Pages URLs, legacy links, and deployed copies are
+  retained. Worker delivery is opt-in: deploy `worker/` first, then connect it
+  in **Settings → Pagecast Worker**.
 
 ## 0.7.1 — 2026-10-13
 
@@ -83,6 +124,7 @@ All notable changes to Pagecast are documented here. This project follows
 - Restart running Pagecast processes after updating. Source checkouts must run
   `npm run build:native` before starting; building and testing require Go.
 - Saved publications, deployed copies, and existing public URLs are retained.
+
 ## 0.7.0 — 2026-08-02
 
 ### Added
